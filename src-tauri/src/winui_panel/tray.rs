@@ -205,6 +205,6 @@ mod tests {
             );
         }
         // Unknown mouse tokens keep the generic formatting path.
-        assert_eq!(format_tray_shortcut(Some("MouseLeft")), "Mouseleft");
+        assert_eq!(format_tray_shortcut(Some("MouseLeft")), "MouseLeft");
     }
 }
