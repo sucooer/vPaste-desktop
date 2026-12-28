@@ -75,6 +75,7 @@ mod maintenance;
 mod media_resources;
 #[cfg(debug_assertions)]
 mod memory_profile;
+mod mouse_shortcut;
 #[cfg(target_os = "macos")]
 mod native_drag_preview;
 #[cfg(target_os = "macos")]
@@ -7533,6 +7534,30 @@ fn parse_shortcut(shortcut: &str, label: &str) -> Result<Shortcut, String> {
 
 type Binding = Result<Option<Shortcut>, String>;
 
+/// The main-window trigger is either a keyboard shortcut or a mouse button.
+/// Only this binding accepts a mouse button; the other two stay keyboard-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainShortcut {
+    Key(Shortcut),
+    Mouse(mouse_shortcut::MouseButton),
+}
+
+impl MainShortcut {
+    fn describe(self) -> String {
+        match self {
+            Self::Key(shortcut) => shortcut.to_string(),
+            Self::Mouse(button) => button.token().to_string(),
+        }
+    }
+}
+
+fn parse_main_shortcut(shortcut: Option<&str>) -> Option<mouse_shortcut::MouseButton> {
+    shortcut
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(mouse_shortcut::MouseButton::parse)
+}
+
 fn parse_optional_shortcut(shortcut: Option<&str>, label: &str) -> Binding {
     shortcut
         .map(str::trim)
@@ -7541,7 +7566,12 @@ fn parse_optional_shortcut(shortcut: Option<&str>, label: &str) -> Binding {
         .transpose()
 }
 
-fn validate_main_window_shortcut(shortcut: Option<&str>) -> Binding {
+fn validate_main_window_shortcut(shortcut: Option<&str>) -> Result<Option<MainShortcut>, String> {
+    if let Some(button) = parse_main_shortcut(shortcut) {
+        // A bare mouse button has no modifiers and cannot collide with a
+        // keyboard binding, so only the token shape needs validating.
+        return Ok(Some(MainShortcut::Mouse(button)));
+    }
     let Some(key) = parse_optional_shortcut(shortcut, "Open main window")? else {
         return Ok(None);
     };
@@ -7560,7 +7590,7 @@ fn validate_main_window_shortcut(shortcut: Option<&str>) -> Binding {
             "This shortcut is reserved for quick input. Choose another shortcut.",
         ));
     }
-    Ok(Some(key))
+    Ok(Some(MainShortcut::Key(key)))
 }
 
 fn validate_paste_as_text_shortcut(shortcut: Option<&str>) -> Binding {
@@ -7621,11 +7651,25 @@ fn validate_paste_queue_shortcut(shortcut: Option<&str>) -> Binding {
     Ok(Some(key))
 }
 
-fn shortcut_bindings(keys: &config::Shortcutkey) -> [Binding; 3] {
+/// The main-window trigger plus the two keyboard-only bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortcutBindings {
+    main: Option<MainShortcut>,
+    queue: Option<Shortcut>,
+    plain: Option<Shortcut>,
+}
+
+/// Validates each binding independently, then marks every binding that
+/// duplicates another one. A binding that fails on its own keeps its own error.
+fn validated_shortcut_bindings(
+    keys: &config::Shortcutkey,
+) -> [Result<Option<MainShortcut>, String>; 3] {
     let bindings = [
         validate_main_window_shortcut(keys.main_window.as_deref()),
-        validate_paste_queue_shortcut(keys.paste_queue_toggle.as_deref()),
-        validate_paste_as_text_shortcut(keys.paste_into_plain_text.as_deref()),
+        validate_paste_queue_shortcut(keys.paste_queue_toggle.as_deref())
+            .map(|queue| queue.map(MainShortcut::Key)),
+        validate_paste_as_text_shortcut(keys.paste_into_plain_text.as_deref())
+            .map(|plain| plain.map(MainShortcut::Key)),
     ];
     std::array::from_fn(|i| {
         let key = bindings[i].clone()?;
@@ -7643,16 +7687,44 @@ fn shortcut_bindings(keys: &config::Shortcutkey) -> [Binding; 3] {
     })
 }
 
-fn validate_shortcut_config(config: &Config) -> Result<[Option<Shortcut>; 2], String> {
-    let [main, queue, plain] = shortcut_bindings(&config.shortcut_keys);
-    plain?;
-    Ok([main?, queue?])
+/// Keyboard-only view of the three bindings. A mouse main-window trigger
+/// resolves to `None` here; callers that accept it use
+/// [`resolve_shortcut_bindings`] instead.
+fn shortcut_bindings(keys: &config::Shortcutkey) -> [Binding; 3] {
+    validated_shortcut_bindings(keys).map(|binding| {
+        binding.map(|binding| {
+            binding.and_then(|binding| match binding {
+                MainShortcut::Key(key) => Some(key),
+                MainShortcut::Mouse(_) => None,
+            })
+        })
+    })
+}
+
+fn resolve_shortcut_bindings(keys: &config::Shortcutkey) -> Result<ShortcutBindings, String> {
+    let [main, queue, plain] = validated_shortcut_bindings(keys);
+    let plain = plain?.map(|plain| match plain {
+        MainShortcut::Key(key) => key,
+        MainShortcut::Mouse(_) => unreachable!("paste as plain text stays keyboard-only"),
+    });
+    Ok(ShortcutBindings {
+        main: main?,
+        queue: queue?.map(|queue| match queue {
+            MainShortcut::Key(key) => key,
+            MainShortcut::Mouse(_) => unreachable!("paste queue stays keyboard-only"),
+        }),
+        plain,
+    })
+}
+
+fn validate_shortcut_config(config: &Config) -> Result<ShortcutBindings, String> {
+    resolve_shortcut_bindings(&config.shortcut_keys)
 }
 
 fn replace_shortcuts<T>(
-    old: [Option<Shortcut>; 2],
-    new: [Option<Shortcut>; 2],
-    mut change: impl FnMut(Shortcut, bool) -> Result<(), String>,
+    old: [Option<MainShortcut>; 2],
+    new: [Option<MainShortcut>; 2],
+    mut change: impl FnMut(MainShortcut, bool) -> Result<(), String>,
     commit: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let mut undo = Vec::new();
@@ -7683,15 +7755,41 @@ fn replace_shortcuts<T>(
     })
 }
 
+/// A mouse binding needs the platform hook. macOS refuses to create an
+/// event tap without Accessibility permission, which would leave the saved
+/// binding silently inert instead of reporting the real cause.
+fn ensure_mouse_shortcut_available() -> Result<(), String> {
+    if is_process_trusted_with_prompt(false) {
+        return Ok(());
+    }
+    Err(language::translate_current(
+        "Accessibility permission is required to use a mouse button shortcut",
+    ))
+}
+
 fn register_main_window_shortcut(
     app: &tauri::AppHandle,
-    shortcut: Option<Shortcut>,
+    shortcut: Option<MainShortcut>,
 ) -> Result<ShortcutRegistrationInfo, String> {
     let Some(shortcut) = shortcut else {
         return Ok(ShortcutRegistrationInfo {
             registered: false,
             conflict: false,
         });
+    };
+
+    if let MainShortcut::Mouse(button) = shortcut {
+        ensure_mouse_shortcut_available()?;
+        let runtime = mouse_shortcut::runtime();
+        runtime.set_binding(Some(button));
+        runtime.ensure_hook();
+        return Ok(ShortcutRegistrationInfo {
+            registered: true,
+            conflict: false,
+        });
+    }
+    let MainShortcut::Key(shortcut) = shortcut else {
+        unreachable!("mouse bindings return above");
     };
 
     #[cfg(target_os = "windows")]
@@ -7729,10 +7827,20 @@ fn register_main_window_shortcut(
 
 fn unregister_main_window_shortcut(
     app: &tauri::AppHandle,
-    shortcut: Option<Shortcut>,
+    shortcut: Option<MainShortcut>,
 ) -> Result<(), String> {
     let Some(shortcut) = shortcut else {
         return Ok(());
+    };
+
+    if let MainShortcut::Mouse(_) = shortcut {
+        // The hook thread stays alive; clearing the binding makes it a
+        // pass-through until the next registration.
+        mouse_shortcut::runtime().set_binding(None);
+        return Ok(());
+    }
+    let MainShortcut::Key(shortcut) = shortcut else {
+        unreachable!("mouse bindings return above");
     };
 
     #[cfg(target_os = "windows")]
@@ -7753,9 +7861,27 @@ fn unregister_main_window_shortcut(
     Ok(())
 }
 
-fn configured_main_window_shortcut() -> Binding {
-    let [main, _, _] = shortcut_bindings(&config::get().shortcut_keys);
-    main
+fn configured_main_window_shortcut() -> Result<Option<MainShortcut>, String> {
+    validate_main_window_shortcut(config::get().shortcut_keys.main_window.as_deref())
+}
+
+/// Connects the low-level mouse hook to the main-window toggle and the
+/// settings recorder. The hook thread owns no `AppHandle`, so every dispatch
+/// hops to the main thread.
+fn install_mouse_shortcut_sink(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    mouse_shortcut::runtime().set_sink(Box::new(move |dispatch| {
+        let inner = handle.clone();
+        let _ = handle.run_on_main_thread(move || match dispatch {
+            mouse_shortcut::Dispatch::Toggle => toggle_clipboard_window(&inner),
+            mouse_shortcut::Dispatch::Recorded(button) => {
+                if let Err(err) = inner.emit_to("config", "main-shortcut-recorded", button.token())
+                {
+                    error!("Mouse shortcut recording delivery failed: {err}");
+                }
+            }
+        });
+    }));
 }
 
 fn configured_paste_queue_shortcut() -> Binding {
@@ -7780,6 +7906,9 @@ fn begin_main_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
     unregister_main_window_shortcut(&app, current_shortcut)?;
     #[cfg(target_os = "windows")]
     windows_main_shortcut::set_recording(true);
+    let runtime = mouse_shortcut::runtime();
+    runtime.set_recording(true);
+    runtime.ensure_hook();
     Ok(())
 }
 
@@ -7787,6 +7916,7 @@ fn begin_main_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
 fn end_main_shortcut_recording(app: tauri::AppHandle) -> Result<ShortcutRegistrationInfo, String> {
     #[cfg(target_os = "windows")]
     windows_main_shortcut::set_recording(false);
+    mouse_shortcut::runtime().set_recording(false);
     let current_shortcut = configured_main_window_shortcut()?;
     register_main_window_shortcut(&app, current_shortcut)
 }
@@ -7814,14 +7944,22 @@ fn finish_windows_recording(app: &tauri::AppHandle) {
 
 #[tauri::command]
 fn begin_paste_queue_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
-    unregister_main_window_shortcut(&app, configured_paste_queue_shortcut().unwrap_or(None))
+    unregister_main_window_shortcut(
+        &app,
+        configured_paste_queue_shortcut()
+            .unwrap_or(None)
+            .map(MainShortcut::Key),
+    )
 }
 
 #[tauri::command]
 fn end_paste_queue_shortcut_recording(
     app: tauri::AppHandle,
 ) -> Result<ShortcutRegistrationInfo, String> {
-    register_main_window_shortcut(&app, configured_paste_queue_shortcut()?)
+    register_main_window_shortcut(
+        &app,
+        configured_paste_queue_shortcut()?.map(MainShortcut::Key),
+    )
 }
 
 #[tauri::command]
@@ -7842,9 +7980,9 @@ fn check_paste_queue_shortcut_registration(
             conflict: false,
         });
     }
-    let info = register_main_window_shortcut(&app, Some(parsed))?;
+    let info = register_main_window_shortcut(&app, Some(MainShortcut::Key(parsed)))?;
     if info.registered {
-        unregister_main_window_shortcut(&app, Some(parsed))?;
+        unregister_main_window_shortcut(&app, Some(MainShortcut::Key(parsed)))?;
     }
     Ok(info)
 }
@@ -7855,11 +7993,24 @@ fn check_main_shortcut_registration(
     shortcut: String,
 ) -> Result<ShortcutRegistrationInfo, String> {
     let parsed = validate_main_window_shortcut(Some(&shortcut))?;
-    let Some(shortcut) = parsed else {
+    let Some(parsed) = parsed else {
         return Ok(ShortcutRegistrationInfo {
             registered: false,
             conflict: false,
         });
+    };
+
+    if let MainShortcut::Mouse(_) = parsed {
+        // A low-level mouse hook has no exclusive registration to conflict
+        // with, so only the platform hook itself can fail.
+        ensure_mouse_shortcut_available()?;
+        return Ok(ShortcutRegistrationInfo {
+            registered: true,
+            conflict: false,
+        });
+    }
+    let MainShortcut::Key(shortcut) = parsed else {
+        unreachable!("mouse bindings return above");
     };
 
     #[cfg(target_os = "windows")]
@@ -7878,9 +8029,9 @@ fn check_main_shortcut_registration(
         });
     }
 
-    let info = register_main_window_shortcut(&app, Some(shortcut))?;
+    let info = register_main_window_shortcut(&app, Some(MainShortcut::Key(shortcut)))?;
     if info.registered {
-        unregister_main_window_shortcut(&app, Some(shortcut))?;
+        unregister_main_window_shortcut(&app, Some(MainShortcut::Key(shortcut)))?;
     }
     Ok(info)
 }
@@ -8108,8 +8259,8 @@ mod shortcut_policy_tests {
 
     #[test]
     fn shortcut_changes_roll_back_partial_registration_and_commit_failures() {
-        let [a, b, c, d] =
-            ["Alt+J", "Alt+K", "Alt+L", "Alt+M"].map(|s| s.parse::<Shortcut>().unwrap());
+        let [a, b, c, d] = ["Alt+J", "Alt+K", "Alt+L", "Alt+M"]
+            .map(|s| MainShortcut::Key(s.parse::<Shortcut>().unwrap()));
         let old = [Some(a), Some(b)];
         for failure in [Some((d, true)), Some((b, false)), None] {
             let mut active = vec![a, b];
@@ -8151,12 +8302,16 @@ mod shortcut_policy_tests {
         let mut config = Config::default();
         config.shortcut_keys.paste_queue_toggle = Some("Alt+Dead".into());
         let [main, queue, _] = shortcut_bindings(&config.shortcut_keys);
-        let old = [main.ok().flatten(), queue.ok().flatten()];
+        let old = [
+            main.ok().flatten().map(MainShortcut::Key),
+            queue.ok().flatten().map(MainShortcut::Key),
+        ];
         config.shortcut_keys.paste_queue_toggle = Some("Alt+K".into());
         let mut changes = Vec::new();
+        let next = validate_shortcut_config(&config).unwrap();
         replace_shortcuts(
             old,
-            validate_shortcut_config(&config).unwrap(),
+            [next.main, next.queue.map(MainShortcut::Key)],
             |key, enabled| {
                 changes.push((key, enabled));
                 Ok(())
@@ -8164,7 +8319,7 @@ mod shortcut_policy_tests {
             || Ok(()),
         )
         .unwrap();
-        assert_eq!(changes, [(parsed("Alt+K"), true)]);
+        assert_eq!(changes, [(MainShortcut::Key(parsed("Alt+K")), true)]);
         config.shortcut_keys.paste_queue_toggle = Some("Option+KeyV".into());
         let [main, queue, _] = shortcut_bindings(&config.shortcut_keys);
         assert!(main.is_err() && queue.is_err());
@@ -8332,6 +8487,71 @@ mod shortcut_policy_tests {
     fn rejects_unsupported_shortcut_keys_without_panicking() {
         assert!(validate_main_window_shortcut(Some("Alt+Dead")).is_err());
         assert!(validate_paste_as_text_shortcut(Some("Shift+Unidentified")).is_err());
+    }
+
+    #[test]
+    fn main_window_accepts_bare_mouse_buttons() {
+        for token in ["MouseMiddle", "MouseBack", "MouseForward"] {
+            assert_eq!(
+                validate_main_window_shortcut(Some(token)),
+                Ok(Some(MainShortcut::Mouse(
+                    mouse_shortcut::MouseButton::parse(token).unwrap()
+                ))),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_buttons_are_rejected_for_the_other_bindings() {
+        for token in ["MouseMiddle", "MouseBack", "MouseForward"] {
+            assert!(
+                validate_paste_queue_shortcut(Some(token)).is_err(),
+                "{token}"
+            );
+            assert!(
+                validate_paste_as_text_shortcut(Some(token)).is_err(),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn modifier_joined_mouse_tokens_stay_invalid() {
+        for token in ["Alt+MouseMiddle", "MouseBack+Shift", "Ctrl+MouseForward"] {
+            assert!(
+                validate_main_window_shortcut(Some(token)).is_err(),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mouse_main_shortcut_cannot_collide_with_a_keyboard_binding() {
+        let mut config = Config::default();
+        config.shortcut_keys.main_window = Some("MouseMiddle".to_string());
+        config.shortcut_keys.paste_queue_toggle = Some("Alt+Shift+V".to_string());
+        assert!(validate_shortcut_config(&config).is_ok());
+
+        // An empty queue binding still resolves without a false duplicate.
+        config.shortcut_keys.paste_queue_toggle = None;
+        assert!(validate_shortcut_config(&config).is_ok());
+    }
+
+    #[test]
+    fn mouse_tokens_round_trip_through_the_config_string() {
+        for button in [
+            mouse_shortcut::MouseButton::Middle,
+            mouse_shortcut::MouseButton::Back,
+            mouse_shortcut::MouseButton::Forward,
+        ] {
+            assert_eq!(
+                validate_main_window_shortcut(Some(button.token())),
+                Ok(Some(MainShortcut::Mouse(button))),
+                "{}",
+                button.token()
+            );
+        }
     }
 }
 
@@ -8805,7 +9025,8 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         config_struct.startup = false;
     }
     config_struct.shortcut_keys.plain_text_migrated = true;
-    let next_keys = validate_shortcut_config(&config_struct)?;
+    let next = validate_shortcut_config(&config_struct)?;
+    let next_keys = [next.main, next.queue.map(MainShortcut::Key)];
     config_struct.auto_cleanup.validate()?;
 
     let previous_config = config::get();
@@ -8822,15 +9043,23 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         &PathBuf::from(&next_history_dir).join(HISTORY_ARCHIVE_DB),
     )
     .map_err(|err| err.to_string())?;
-    let [main, queue, _] = shortcut_bindings(&previous_config.shortcut_keys);
-    let configured = [main, queue].map(|binding| binding.ok().flatten());
+    let previous =
+        resolve_shortcut_bindings(&previous_config.shortcut_keys).unwrap_or(ShortcutBindings {
+            main: None,
+            queue: None,
+            plain: None,
+        });
+    let configured = [previous.main, previous.queue.map(MainShortcut::Key)];
     let previous_keys = configured.map(|binding| {
-        binding.filter(|key| {
-            #[cfg(target_os = "windows")]
-            if windows_main_shortcut::matches(*key) {
-                return windows_main_shortcut::is_enabled();
+        binding.filter(|key| match key {
+            MainShortcut::Mouse(_) => mouse_shortcut::runtime().is_active(),
+            MainShortcut::Key(key) => {
+                #[cfg(target_os = "windows")]
+                if windows_main_shortcut::matches(*key) {
+                    return windows_main_shortcut::is_enabled();
+                }
+                app.global_shortcut().is_registered(*key)
             }
-            app.global_shortcut().is_registered(*key)
         })
     });
     let automatic_updates_enabled = config_struct.update_check_enabled;
@@ -8848,14 +9077,14 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         previous: TRAY_ICON_VISIBLE.load(Ordering::SeqCst),
         next: config_struct.display_tray_icon,
     };
-    let change = |key, enable: bool| {
+    let change = |key: MainShortcut, enable: bool| {
         if !enable {
             return unregister_main_window_shortcut(&app, Some(key));
         }
         if !register_main_window_shortcut(&app, Some(key))?.registered {
             return Err(language::translate_current_with(
                 "Shortcut {key} is already in use by another app",
-                &[("{key}", &key.to_string())],
+                &[("{key}", &key.describe())],
             ));
         }
         Ok(())
@@ -8877,7 +9106,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
             .filter(|key| !previous_keys.contains(&Some(*key)))
         {
             if let Err(reason) = change(key, true) {
-                error!("Failed to restore suspended shortcut {key}: {reason}");
+                error!(
+                    "Failed to restore suspended shortcut {}: {reason}",
+                    key.describe()
+                );
                 err.push_str(&language::translate_current_with(
                     "; failed to restore shortcut: {error}",
                     &[("{error}", &reason)],
@@ -15272,17 +15504,28 @@ fn main() {
                 }
             }
             if !local_acceptance_no_capture() {
-                let [main, queue, plain] = shortcut_bindings(&config.shortcut_keys);
-                if let Err(err) = plain {
-                    error!("Invalid plain text shortcut: {err}");
-                }
-                for (label, binding) in [("main", main), ("paste queue", queue)] {
-                    match binding.and_then(|key| register_main_window_shortcut(&handle, key)) {
-                        Ok(info) if info.registered => info!("Registered {label} shortcut"),
-                        Ok(info) if info.conflict => error!("Startup {label} shortcut conflict"),
-                        Ok(_) => info!("No {label} shortcut configured"),
-                        Err(err) => error!("Cannot register {label} shortcut: {err}"),
+                install_mouse_shortcut_sink(&handle);
+                let bindings = resolve_shortcut_bindings(&config.shortcut_keys);
+                match bindings {
+                    Ok(bindings) => {
+                        let startup_keys = [
+                            ("main", bindings.main),
+                            ("paste queue", bindings.queue.map(MainShortcut::Key)),
+                        ];
+                        for (label, binding) in startup_keys {
+                            match register_main_window_shortcut(&handle, binding) {
+                                Ok(info) if info.registered => {
+                                    info!("Registered {label} shortcut")
+                                }
+                                Ok(info) if info.conflict => {
+                                    error!("Startup {label} shortcut conflict")
+                                }
+                                Ok(_) => info!("No {label} shortcut configured"),
+                                Err(err) => error!("Cannot register {label} shortcut: {err}"),
+                            }
+                        }
                     }
+                    Err(err) => error!("Cannot resolve startup shortcuts: {err}"),
                 }
             }
             #[cfg(all(target_os = "windows", feature = "winui"))]

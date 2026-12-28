@@ -46,6 +46,8 @@ it("previews the reused tutorial without writing onboarding, filter, or appearan
     }));
     act(() => open({ payload: { platform: "windows", shortcut: "Alt+V", languageCode: "English", themePreview: "light" } }));
     expect(screen.getByText("windows · Alt + V")).toBeVisible();
+    act(() => open({ payload: { platform: "windows", shortcut: "MouseMiddle", languageCode: "English", themePreview: "light" } }));
+    expect(screen.getByText("windows · settings.shortcuts.key.mouseMiddle")).toBeVisible();
     expect(screen.getByText("4 filters")).toBeVisible();
     fireEvent.click(screen.getByText("Finish preview"));
     await waitFor(() => expect(native.invoke).toHaveBeenCalledWith("close_dev_tutorial_window"));

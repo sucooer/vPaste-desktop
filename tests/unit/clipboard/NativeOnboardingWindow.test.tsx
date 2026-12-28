@@ -17,9 +17,10 @@ vi.mock("../../../src/lang", () => ({
     resolvedLanguage: (language?: string, systemLanguage?: string) => language === "system" ? systemLanguage : language,
 }));
 vi.mock("../../../src/clipboard/TutorialOverlay", () => ({
-    default: (props: { filters: TutorialFilterTab[]; onToggleFilter: (id: string, enabled: boolean) => void;
+    default: (props: { shortcutText: string; filters: TutorialFilterTab[]; onToggleFilter: (id: string, enabled: boolean) => void;
         onComplete: () => void; onShortcutDemoAvailabilityChange: (enabled: boolean) => void }) => (
         <div>
+            <span data-testid="shortcut">{props.shortcutText}</span>
             <output>{props.filters.filter(filter => filter.enabled).map(filter => filter.id).join(",")}</output>
             <button onClick={() => props.onToggleFilter("text", false)}>Disable text</button>
             <button onClick={() => props.onShortcutDemoAvailabilityChange(true)}>Practice</button>
@@ -153,6 +154,20 @@ describe("native-session first-run guide", () => {
         await screen.findByText("Finish");
         expect(document.querySelector("output")).toHaveTextContent("");
         expect(bridge.invoke).not.toHaveBeenCalledWith("save_custom_tabs", expect.anything());
+    });
+
+    it("shows a mouse main-window binding as its translated button label", async () => {
+        bridge.invoke.mockImplementation(async (command: string) => {
+            if (command === "get_config") return JSON.stringify({
+                multilingual: "English", onboarding_completed: false,
+                shortcut_keys: { main_window: "MouseMiddle" },
+            });
+            if (command === "get_custom_tabs") return [];
+            return undefined;
+        });
+        render(<NativeOnboardingWindow />);
+        await showGuide();
+        expect(await screen.findByTestId("shortcut")).toHaveTextContent("settings.shortcuts.key.mouseMiddle");
     });
 
     it("hides the final illustration before native completion can hide and detach its owner", async () => {

@@ -30,7 +30,11 @@ export default function NativeOnboardingWindow() {
     const saved = useRef<CustomTab[]>([]);
     const writes = useRef(Promise.resolve());
     const completing = useRef(false);
-    const initialization = useRef<Promise<{ tabs: CustomTab[]; config: ConfigData }> | null>(null);
+    const initialization = useRef<Promise<{
+        tabs: CustomTab[];
+        config: ConfigData;
+        pack: ReturnType<typeof getLanguagePack>;
+    }> | null>(null);
 
     useEffect(() => {
         let disposed = false;
@@ -50,23 +54,25 @@ export default function NativeOnboardingWindow() {
                 welcomeImage.decode?.().catch(() => undefined),
             ]);
             const config = JSON.parse(rawConfig) as ConfigData;
+            const pack = getLanguagePack(resolvedLanguage(config.multilingual, config.system_language));
             const { stored, tabs: previous } = configuredTutorialTabs(value);
             const initial = initializeTutorialFilterTabs(previous, config.onboarding_completed === false,
-                key => translateWithPack(getLanguagePack(resolvedLanguage(config.multilingual, config.system_language)), key));
+                key => translateWithPack(pack, key));
             if (initial !== previous || (!stored.length && previous.length)) {
                 saveCustomTabs(initial);
                 await invoke("save_custom_tabs", { tabs: initial });
                 await emit("custom-tabs-changed", { tabs: initial });
             }
             await invoke("begin_onboarding");
-            return { tabs: initial, config };
+            return { tabs: initial, config, pack };
         })();
         void initialization.current.then(result => {
             if (disposed) return;
             draft.current = saved.current = result.tabs;
             setTabs(result.tabs);
             setLanguageCode(result.config.multilingual);
-            setShortcut(formatShortcutLabel(mainShortcutFromConfig(result.config), false));
+            setShortcut(formatShortcutLabel(mainShortcutFromConfig(result.config), false,
+                key => translateWithPack(result.pack, key)));
             setActionError("");
         }).catch(reason => {
             if (!disposed) setActionError(String(reason));

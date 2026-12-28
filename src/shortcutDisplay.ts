@@ -125,6 +125,31 @@ export function isWindowsPlatform(): boolean {
     return platformString().startsWith("win");
 }
 
+/** Mouse buttons that may trigger the main-window shortcut. */
+export type MouseShortcutButton = "MouseMiddle" | "MouseBack" | "MouseForward";
+
+/** Translation key shown for each bindable mouse button. */
+export const MOUSE_SHORTCUT_LABEL_KEYS: Record<MouseShortcutButton, string> = {
+    MouseMiddle: "settings.shortcuts.key.mouseMiddle",
+    MouseBack: "settings.shortcuts.key.mouseBack",
+    MouseForward: "settings.shortcuts.key.mouseForward",
+};
+
+const MOUSE_SHORTCUT_BUTTONS = Object.keys(MOUSE_SHORTCUT_LABEL_KEYS) as MouseShortcutButton[];
+
+/**
+ * Resolves a persisted bare mouse token. Mouse bindings never join modifiers,
+ * so `Alt+MouseMiddle` and unknown buttons are rejected.
+ */
+export function resolveMouseShortcutButton(value?: string | null): MouseShortcutButton | null {
+    const normalized = (value ?? "").trim().toLowerCase();
+    return MOUSE_SHORTCUT_BUTTONS.find(button => button.toLowerCase() === normalized) ?? null;
+}
+
+export function isMouseShortcut(value?: string | null): boolean {
+    return resolveMouseShortcutButton(value) !== null;
+}
+
 export function getModifierDisplayLabel(modifier: string, macPlatform = isMacPlatform()): string {
     const normalized = modifier.trim().toLowerCase();
 
@@ -135,8 +160,18 @@ export function getModifierDisplayLabel(modifier: string, macPlatform = isMacPla
     return modifier;
 }
 
-export function formatShortcutLabel(value?: string, macPlatform = isMacPlatform()): string {
+export function formatShortcutLabel(
+    value?: string,
+    macPlatform = isMacPlatform(),
+    translate?: (key: string) => string,
+): string {
     if (!value) return "";
+
+    const mouseButton = resolveMouseShortcutButton(value);
+    if (mouseButton) {
+        const labelKey = MOUSE_SHORTCUT_LABEL_KEYS[mouseButton];
+        return translate ? translate(labelKey) : mouseButton;
+    }
 
     return value
         .split("+")

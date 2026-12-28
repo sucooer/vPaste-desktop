@@ -108,7 +108,11 @@ impl Menu {
 fn main_shortcut(configured: Option<&str>) -> Option<Value> {
     use tauri_plugin_global_shortcut::Code;
 
-    let shortcut = crate::validate_main_window_shortcut(configured).ok()??;
+    let shortcut = match crate::validate_main_window_shortcut(configured).ok()?? {
+        // AppKit menu key equivalents cannot express a mouse button.
+        crate::MainShortcut::Mouse(_) => return None,
+        crate::MainShortcut::Key(shortcut) => shortcut,
+    };
     let native_key = match shortcut.key {
         Code::Space => " ",
         Code::Tab => "\t",

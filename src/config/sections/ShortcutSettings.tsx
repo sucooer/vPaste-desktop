@@ -5,9 +5,11 @@ import {
     formatShortcutLabel,
     getModifierDisplayLabel,
     isMacPlatform,
+    isMouseShortcut,
     isWindowsPlatform,
     resolveShortcutEventKey,
     shouldIgnoreShortcutEvent,
+    type MouseShortcutButton,
 } from "../../shortcutDisplay";
 import type { SettingsBridge } from "../SettingsBridge";
 import type { SettingsSectionProps, Shortcutkey, ShortcutRegistrationInfo, SettingsSaveInfo, TFunction } from "../settingsTypes";
@@ -40,6 +42,17 @@ function hasShortcutModifier(value: string) {
         .some(part => ["ctrl", "alt", "shift", "super"].includes(part));
 }
 
+// DOM `MouseEvent.button`: 0 left, 1 middle, 2 right, 3 back, 4 forward.
+const MOUSE_SHORTCUT_BY_EVENT_BUTTON: Record<number, MouseShortcutButton> = {
+    1: "MouseMiddle",
+    3: "MouseBack",
+    4: "MouseForward",
+};
+
+function mouseShortcutFromEvent(event: MouseEvent): MouseShortcutButton | null {
+    return MOUSE_SHORTCUT_BY_EVENT_BUTTON[event.button] ?? null;
+}
+
 function isBlockedMainShortcut(value: string) {
     const normalized = normalizeShortcutForPolicy(value);
     return (normalized === "super+v" && !isWindowsPlatform())
@@ -59,9 +72,11 @@ function isReservedQuickInputShortcut(value: string) {
     return parts.some(part => /^[1-9]$/.test(part) || (isMacPlatform() && ["a", "f"].includes(part)));
 }
 
-function isReservedQuickInputShortcutEvent(event?: React.KeyboardEvent) {
+function isReservedQuickInputShortcutEvent(event?: ShortcutRecordEvent) {
     if (!isMacPlatform() || !event?.altKey || event.ctrlKey || event.metaKey) return false;
-    return event.code === "KeyA" || event.code === "KeyF" || /^Digit[1-9]$/.test(event.code);
+    // A mouse press carries no key position.
+    const code = "code" in event ? event.code : "";
+    return code === "KeyA" || code === "KeyF" || /^Digit[1-9]$/.test(code);
 }
 
 function isReservedPasteAsTextShortcut(value: string) {
@@ -90,7 +105,10 @@ function getErrorText(errorValue: unknown): string {
 export default function ShortcutSettings({ bridge, config, t, onSave }: SettingsSectionProps) {
     const quickInputModifier = getModifierDisplayLabel("alt");
 
-    const validateMainWindowShortcut = (value: string, event?: React.KeyboardEvent) => {
+    const validateMainWindowShortcut = (value: string, event?: ShortcutRecordEvent) => {
+        // A bare mouse button binds without modifiers and cannot collide with a
+        // keyboard binding, so only its token shape needs validating.
+        if (isMouseShortcut(value)) return null;
         if (!hasShortcutModifier(value)) {
             return t("settings.shortcut.requiresModifier");
         }
@@ -103,7 +121,8 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
         return null;
     };
 
-    const validatePasteQueueShortcut = (value: string, event?: React.KeyboardEvent) => {
+    const validatePasteQueueShortcut = (value: string, event?: ShortcutRecordEvent) => {
+        if (isMouseShortcut(value)) return t("settings.shortcut.invalid");
         const commonError = validateMainWindowShortcut(value, event);
         if (commonError) return commonError;
         const normalized = normalizeShortcutForPolicy(value);
@@ -113,7 +132,8 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
         return null;
     };
 
-    const validatePasteAsTextShortcut = (value: string, event?: React.KeyboardEvent) => {
+    const validatePasteAsTextShortcut = (value: string, event?: ShortcutRecordEvent) => {
+        if (isMouseShortcut(value)) return t("settings.shortcut.invalid");
         if (isReservedQuickInputShortcut(value) || isReservedQuickInputShortcutEvent(event)) {
             return t("settings.shortcut.quickInputConflict", { modifier: quickInputModifier });
         }
@@ -144,6 +164,8 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
                         label={t("settings.shortcuts.main")}
                         value={config.shortcut_keys.main_window}
                         nativeRecordingBridge={isWindowsPlatform() ? bridge : undefined}
+                        recordedShortcutBridge={bridge}
+                        allowMouseButtons
                         onChange={(v) => handleShortcutChange('main_window', v)}
                         onRecordingStart={() => bridge.invoke('begin_main_shortcut_recording')}
                         onRecordingCancel={() => bridge.invoke<ShortcutRegistrationInfo>('end_main_shortcut_recording')}
@@ -235,15 +257,19 @@ function FixedShortcutItem({ label, secondary, value }: { label: string, seconda
     );
 }
 
-function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordingStart, onRecordingCancel, checkRegistration, validate, t }: {
+type ShortcutRecordEvent = React.KeyboardEvent | React.MouseEvent;
+
+function ShortcutItem({ label, value, nativeRecordingBridge, recordedShortcutBridge, allowMouseButtons = false, onChange, onRecordingStart, onRecordingCancel, checkRegistration, validate, t }: {
     label: string,
     value?: string,
     nativeRecordingBridge?: SettingsBridge,
+    recordedShortcutBridge?: SettingsBridge,
+    allowMouseButtons?: boolean,
     onChange: (v: string) => void | Promise<SettingsSaveInfo | null | void>,
     onRecordingStart?: () => void | Promise<unknown>,
     onRecordingCancel?: () => Promise<ShortcutRegistrationInfo>,
     checkRegistration?: (v: string) => Promise<ShortcutRegistrationInfo>,
-    validate?: (v: string, event?: React.KeyboardEvent) => string | null,
+    validate?: (v: string, event?: ShortcutRecordEvent) => string | null,
     t: TFunction
 }) {
     const [recording, setRecording] = React.useState(false);
@@ -297,14 +323,19 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         restoreRecordedShortcut();
     };
 
+    // The Win+V helper and the low-level mouse hook both report through this
+    // event; macOS needs it too because its event tap swallows the press
+    // before the WebView sees it.
+    const recordingBridge = recordedShortcutBridge ?? nativeRecordingBridge;
+
     React.useEffect(() => {
-        if (!recording || !nativeRecordingBridge) return;
+        if (!recording || !recordingBridge) return;
         const handleWindowBlur = () => {
             if (!saving.current) stopRecordingAndRestore();
         };
         window.addEventListener("blur", handleWindowBlur);
         return () => window.removeEventListener("blur", handleWindowBlur);
-    }, [recording, nativeRecordingBridge]);
+    }, [recording, recordingBridge]);
 
     const startRecording = () => {
         if (recordingActive.current || saving.current) return;
@@ -312,10 +343,12 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         recordingActive.current = true;
         setErrorMessage(null);
         void (async () => {
-            if (nativeRecordingBridge) {
-                const unlisten = await nativeRecordingBridge.listen<string>("main-shortcut-recorded", event => {
-                    if (session.current === currentSession && recordingActive.current && event.payload === "Super+V") {
-                        saveShortcut(event.payload);
+            if (recordingBridge) {
+                const unlisten = await recordingBridge.listen<string>("main-shortcut-recorded", event => {
+                    const payload = typeof event.payload === "string" ? event.payload : "";
+                    if (session.current === currentSession && recordingActive.current
+                        && (payload === "Super+V" || isMouseShortcut(payload))) {
+                        saveShortcut(payload);
                     }
                 });
                 if (session.current !== currentSession) { unlisten(); return; }
@@ -359,7 +392,19 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         saveShortcut(key ? [...modifiers, key].join('+') : null, e);
     };
 
-    const saveShortcut = (shortcut: string | null, event?: React.KeyboardEvent) => {
+    const handleMouseDown = (e: React.MouseEvent) => {
+        if (!recording || !allowMouseButtons) return;
+        const button = mouseShortcutFromEvent(e.nativeEvent);
+        // Left and right clicks keep recording open for keyboard input.
+        if (!button) return;
+        e.preventDefault();
+        e.stopPropagation();
+        // Modifiers are not part of a mouse binding; the hook records the bare
+        // button, so the DOM path records the same bare token.
+        saveShortcut(button, e);
+    };
+
+    const saveShortcut = (shortcut: string | null, event?: ShortcutRecordEvent) => {
         if (!recordingActive.current || saving.current) return;
         if (!shortcut) {
             setErrorMessage(t("settings.shortcut.invalid"));
@@ -401,7 +446,7 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
 
     const displayedValue = recording
         ? t("settings.shortcut.recording")
-        : formatShortcutLabel(value) || t("settings.shortcut.clickToSet");
+        : formatShortcutLabel(value, isMacPlatform(), key => t(key)) || t("settings.shortcut.clickToSet");
 
     return (
         <SettingsRow
@@ -417,6 +462,7 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
                     aria-describedby={errorMessage ? errorId : undefined}
                     onClick={startRecording}
                     onKeyDown={recording ? handleKeyDown : undefined}
+                    onMouseDown={recording ? handleMouseDown : undefined}
                     onBlur={() => {
                         if (recordingActive.current && !saving.current) {
                             stopRecordingAndRestore();

@@ -63,7 +63,8 @@ describe("Shortcut settings recorder", () => {
             if (phase === "exception" && name.startsWith("end")) throw new Error("restore failed");
             return { registered: !name.startsWith(phase), conflict: name.startsWith(phase) };
         });
-        const bridge = { invoke } as unknown as SettingsBridge;
+        // The main recorder listens for the native mouse hook on every platform.
+        const bridge = { invoke, listen: vi.fn(async () => () => undefined) } as unknown as SettingsBridge;
         const onSave = vi.fn();
         render(<AppThemeProvider><ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} /></AppThemeProvider>);
         await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
@@ -125,6 +126,33 @@ describe("Shortcut settings recorder", () => {
             expect(await screen.findByRole("alert")).toHaveTextContent("settings.shortcut.unsupportedSystem");
             expect(onSave).not.toHaveBeenCalled();
         }
+    });
+
+    it("releases macOS mouse recording on window blur", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        const unlisten = vi.fn();
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async () => unlisten) as unknown as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        await screen.findByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ });
+        // Leaving the window must not leave the global event tap armed.
+        fireEvent.blur(window);
+
+        expect(unlisten).toHaveBeenCalledOnce();
+        expect(invoke).toHaveBeenCalledWith("end_main_shortcut_recording");
+        expect(onSave).not.toHaveBeenCalled();
     });
 
     it.each(["escape", "blur", "window-blur", "unmount"])("releases native recording on %s and ignores late events", async action => {
@@ -423,5 +451,170 @@ describe("Shortcut settings recorder", () => {
 
         expect(await screen.findByRole("alert")).toHaveTextContent(expectedAlert);
         expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["middle button", 1, "MouseMiddle"],
+        ["back button", 3, "MouseBack"],
+        ["forward button", 4, "MouseForward"],
+    ])("records the %s as the main window shortcut", async (_label, button, token) => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async () => () => undefined) as unknown as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        const recorder = await screen.findByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ });
+        fireEvent.mouseDown(recorder, { button });
+
+        await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+            shortcut_keys: { ...DEFAULT_CONFIG.shortcut_keys, main_window: token },
+        })));
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("ignores left and right mouse buttons while recording", async () => {
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async () => () => undefined) as unknown as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        const recorder = await screen.findByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ });
+        for (const button of [0, 2]) fireEvent.mouseDown(recorder, { button });
+        await act(async () => {});
+
+        expect(onSave).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        // Recording stays open so the next button press can still be captured.
+        expect(screen.getByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ })).toBeInTheDocument();
+    });
+
+    it.each(["pasteQueue", "pasteText"])("keeps mouse buttons out of the %s shortcut", async label => {
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async () => () => undefined) as unknown as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: new RegExp(`settings\\.shortcuts\\.${label}`) }));
+        const recorder = await screen.findByRole("button", { name: new RegExp(`settings\\.shortcuts\\.${label}.*settings\\.shortcut\\.recording`) });
+        fireEvent.mouseDown(recorder, { button: 1 });
+        await act(async () => {});
+
+        expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["MouseMiddle", "settings.shortcuts.key.mouseMiddle"],
+        ["MouseBack", "settings.shortcuts.key.mouseBack"],
+        ["MouseForward", "settings.shortcuts.key.mouseForward"],
+    ])("shows a saved %s binding through the translated label", async (token, labelKey) => {
+        const bridge: SettingsBridge = {
+            invoke: vi.fn(async () => null) as SettingsBridge["invoke"],
+            listen: vi.fn(async () => () => undefined) as unknown as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings
+                    bridge={bridge}
+                    config={{ ...DEFAULT_CONFIG, shortcut_keys: { ...DEFAULT_CONFIG.shortcut_keys, main_window: token } }}
+                    onSave={vi.fn(async () => null)}
+                    t={key => key}
+                />
+            </AppThemeProvider>,
+        );
+
+        expect(screen.getByRole("button", { name: `settings.shortcuts.main: ${labelKey}` })).toBeInTheDocument();
+    });
+
+    it.each(["MouseMiddle", "MouseBack", "MouseForward"])("saves a %s payload delivered by the native hook", async token => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let recorded: ((event: { payload: string }) => void) | undefined;
+        const unlisten = vi.fn();
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async (_name, handler) => {
+                recorded = handler;
+                return unlisten;
+            }) as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        await screen.findByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ });
+        act(() => recorded?.({ payload: token }));
+
+        await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+            shortcut_keys: { ...DEFAULT_CONFIG.shortcut_keys, main_window: token },
+        })));
+        expect(invoke).toHaveBeenCalledWith("check_main_shortcut_registration", { shortcut: token });
+        expect(unlisten).toHaveBeenCalled();
+    });
+
+    it("ignores native payloads that are not a bindable mouse button", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let recorded: ((event: { payload: string }) => void) | undefined;
+        const invoke = vi.fn(async () => ({ registered: true, conflict: false }));
+        const bridge: SettingsBridge = {
+            invoke: invoke as SettingsBridge["invoke"],
+            listen: vi.fn(async (_name, handler) => {
+                recorded = handler;
+                return vi.fn();
+            }) as SettingsBridge["listen"],
+            open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(path => path),
+            startWindowDragging: vi.fn(), hideWindow: vi.fn(),
+        };
+        const onSave = vi.fn(async () => null);
+        render(
+            <AppThemeProvider>
+                <ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} />
+            </AppThemeProvider>,
+        );
+
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        await screen.findByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ });
+        for (const payload of ["MouseLeft", "Alt+MouseMiddle", ""]) act(() => recorded?.({ payload }));
+        await act(async () => {});
+
+        expect(onSave).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: /settings\.shortcuts\.main.*settings\.shortcut\.recording/ })).toBeInTheDocument();
     });
 });
