@@ -397,6 +397,7 @@
   "Timed out closing the panel; item kept. Please try again.": "面板关闭超时，粘贴项已保留，请重试",
   "Paste queue runner is not ready": "粘贴队列执行器尚未就绪",
   "Accessibility permission is required to enable the paste queue": "需要辅助功能权限才能启用粘贴队列",
+  "Accessibility permission is required to use a mouse button shortcut": "使用鼠标按键快捷键需要辅助功能权限",
   "File path is empty": "文件路径为空",
   "Could not resolve containing folder": "无法解析所在路径",
   "System folder handler returned error code: {code}": "系统文件夹处理器返回错误码：{code}",
@@ -453,5 +454,8 @@
   "Replace & retry": "覆盖并重新识别",
   "Switched to PP-OCRv5. Your current edits have been kept.": "已切换为 PP-OCRv5，当前保留您的编辑内容。",
   "Download failed. Try again.": "模型下载失败，请重试。",
-  "The local model is missing or damaged. Download it again.": "本地模型缺失或损坏，请重新下载。"
+  "The local model is missing or damaged. Download it again.": "本地模型缺失或损坏，请重新下载。",
+  "Mouse middle button": "鼠标中键",
+  "Mouse back button": "鼠标后退键",
+  "Mouse forward button": "鼠标前进键"
 }

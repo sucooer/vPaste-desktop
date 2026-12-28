@@ -113,6 +113,10 @@ fn tray_serializes_native_equivalents_without_inventing_a_global_shortcut() {
         Some("does-not-exist"),
         Some("Super+V"),
         Some("Ctrl+Numpad1"),
+        // A mouse button has no AppKit key equivalent.
+        Some("MouseMiddle"),
+        Some("MouseBack"),
+        Some("MouseForward"),
     ] {
         assert!(menu(unsupported)["rows"][1].get("shortcut").is_none());
     }

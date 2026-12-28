@@ -29,6 +29,19 @@ fn format_tray_shortcut(raw: Option<&str>) -> String {
     let Some(text) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return String::new();
     };
+    if let Some(button) = crate::mouse_shortcut::MouseButton::parse(text) {
+        return match button {
+            crate::mouse_shortcut::MouseButton::Middle => {
+                crate::language::translate_current("Mouse middle button")
+            }
+            crate::mouse_shortcut::MouseButton::Back => {
+                crate::language::translate_current("Mouse back button")
+            }
+            crate::mouse_shortcut::MouseButton::Forward => {
+                crate::language::translate_current("Mouse forward button")
+            }
+        };
+    }
     text.split('+')
         .map(str::trim)
         .filter(|part| !part.is_empty())
@@ -176,5 +189,22 @@ mod tests {
         assert_eq!(format_tray_shortcut(Some("Super+Alt+v")), "Win+Alt+V");
         assert_eq!(format_tray_shortcut(Some("   ")), "");
         assert_eq!(format_tray_shortcut(None), "");
+    }
+
+    #[test]
+    fn formats_mouse_main_window_shortcut_for_tray_menu() {
+        for (token, label) in [
+            ("MouseMiddle", "Mouse middle button"),
+            ("MouseBack", "Mouse back button"),
+            ("MouseForward", "Mouse forward button"),
+        ] {
+            assert_eq!(
+                format_tray_shortcut(Some(token)),
+                crate::language::translate_current(label),
+                "{token}"
+            );
+        }
+        // Unknown mouse tokens keep the generic formatting path.
+        assert_eq!(format_tray_shortcut(Some("MouseLeft")), "MouseLeft");
     }
 }

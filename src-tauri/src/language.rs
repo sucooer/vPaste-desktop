@@ -151,6 +151,33 @@ mod tests {
     }
 
     #[test]
+    fn mouse_button_labels_resolve_in_every_native_table() {
+        // The tray shows a mouse main-window binding through these labels, so
+        // every table must resolve them instead of falling back to English.
+        for code in ["Chinese", "zh-Hant", "ja", "es", "pt", "ko", "fr", "de"] {
+            for label in [
+                "Mouse middle button",
+                "Mouse back button",
+                "Mouse forward button",
+            ] {
+                let text = labels(code)[label].as_str().unwrap_or_default().to_owned();
+                assert!(!text.trim().is_empty(), "{code}: {label}");
+                assert_ne!(text, label, "{code}: {label} stayed English");
+            }
+        }
+        assert_eq!(labels("Chinese")["Mouse middle button"], "鼠标中键");
+        assert_eq!(
+            labels("de")["Mouse forward button"],
+            PACKS["de"]["translations"]["settings.shortcuts.key.mouseForward"]
+        );
+        assert_eq!(
+            labels("Chinese")
+                ["Accessibility permission is required to use a mouse button shortcut"],
+            "使用鼠标按键快捷键需要辅助功能权限"
+        );
+    }
+
+    #[test]
     fn new_languages_resolve_regions_and_keep_native_fallbacks() {
         for (locale, code, settings) in [
             ("ko-KR", "ko", "vPaste 설정"),

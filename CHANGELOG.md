@@ -2,6 +2,12 @@
 
 All notable public changes to vPaste Desktop will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- **Mouse button main-window shortcut**: the "show main panel" shortcut now accepts the mouse middle button and the back/forward side buttons in addition to keyboard chords, recorded directly from Settings → Shortcuts. The bound button is captured by a low-level hook, so it no longer scrolls, navigates, or opens a new tab while bound. Windows uses a `WH_MOUSE_LL` hook and macOS uses a `CGEventTap`; macOS requires Accessibility permission.
+
 ## 2.1.1 - 2026-12-20
 
 ### Fixed
