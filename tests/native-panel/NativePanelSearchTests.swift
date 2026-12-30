@@ -204,6 +204,18 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testSubmitRepeatCheckIgnoresWindowEventsAndRejectsHeldReturn() throws {
+    let notification = try XCTUnwrap(NSEvent.otherEvent(with: .appKitDefined, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0))
+    XCTAssertFalse(NativePanelController.isRepeatedSubmit(notification))
+    for repeated in [false, true] {
+      let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: repeated, keyCode: 36))
+      XCTAssertEqual(NativePanelController.isRepeatedSubmit(enter), repeated)
+    }
+  }
+
   func testReturnWhileDebouncingUsesNewQueryNotOldSelection() throws {
     try withPanel { controller, search, editor in
       editor.string = "bravo"
@@ -787,8 +799,17 @@ final class NativePanelSearchTests: XCTestCase {
     searchRequests.filter { ["paste", "delete"].contains($0["op"] as? String ?? "") }
   }
 
+  func testImmediatePasteWaitsForInitialHistory() throws {
+    for code: UInt16 in [36, 18] {
+      try withPanel(hashes: ["B", "A"], earlyKey: code) { _, _, _ in
+        XCTAssertEqual(searchRequests.filter { $0["op"] as? String == "paste" }
+          .compactMap { $0["hash"] as? String }, ["B"])
+      }
+    }
+  }
+
   private func withPanel(hashes: [String] = ["A"], tab: [String: Any]? = nil, keywords: String = "",
-    nonAnimatedStartup: Bool = false, _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
+    nonAnimatedStartup: Bool = false, earlyKey: UInt16? = nil, _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
   ) throws {
     _ = NSApplication.shared
     var config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
@@ -809,6 +830,15 @@ final class NativePanelSearchTests: XCTestCase {
     controller.present()
     let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
     let initial = try XCTUnwrap(searchRequests.first { $0["op"] as? String == "history-resume" })
+    if let earlyKey {
+      let panel = try XCTUnwrap(window as? NativeHistoryPanel)
+      if earlyKey == 36 {
+        _ = panel.keyHandler?(try key(36, characters: "\r", window: window))
+      } else {
+        _ = panel.localKeyHandler?(try key(18, characters: "1", window: window, flags: .option))
+      }
+      XCTAssertFalse(searchRequests.contains { $0["op"] as? String == "paste" })
+    }
     if !keywords.isEmpty {
       _ = window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: .command))
     }

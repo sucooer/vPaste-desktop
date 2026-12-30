@@ -50,6 +50,7 @@ type PanelRequest = unsafe extern "C" fn(*const u8, usize);
 type PanelReceive = unsafe extern "C" fn(*const u8, usize);
 type PanelSetBehavior = unsafe extern "C" fn(*const u8, usize) -> i32;
 type PanelSetClickMode = unsafe extern "C" fn(bool) -> i32;
+type PanelSetCaptureHidden = unsafe extern "C" fn(bool) -> i32;
 type PanelSetQueueView = unsafe extern "C" fn(bool) -> i32;
 type PanelSetDiagnosticsLogPath = unsafe extern "C" fn(*const u16) -> i32;
 type PanelUiThreadDetached = unsafe extern "C" fn() -> bool;
@@ -76,6 +77,7 @@ struct PanelApi {
     set_language: PanelSetLanguage,
     set_click_mode: PanelSetClickMode,
     set_behavior: PanelSetBehavior,
+    set_capture_hidden: PanelSetCaptureHidden,
     set_queue_view: PanelSetQueueView,
     hide_for_queue_paste: PanelCall,
     refresh_tags: PanelCall,
@@ -430,6 +432,12 @@ fn load_panel_api() -> Result<PanelApi, String> {
     if set_behavior.is_null() {
         return Err("WinUI behavior export is missing".into());
     }
+    // SAFETY: the symbol name is NUL-terminated; the module stays loaded.
+    let set_capture_hidden =
+        unsafe { GetProcAddress(module, b"vpaste_winui_set_capture_hidden\0".as_ptr().cast()) };
+    if set_capture_hidden.is_null() {
+        return Err("WinUI capture-setting export is missing".into());
+    }
     // 队列窗口句柄导出为可选绑定，保持与既有协议版本 8 兼容。
     let queue_handle =
         unsafe { GetProcAddress(module, b"vpaste_winui_queue_handle\0".as_ptr().cast()) };
@@ -494,6 +502,10 @@ fn load_panel_api() -> Result<PanelApi, String> {
         set_click_mode: unsafe { set_click_mode_symbol(module)? },
         // SAFETY: matches the synchronous byte-buffer C ABI in WinUiPanel.cpp.
         set_behavior: unsafe { std::mem::transmute::<*mut c_void, PanelSetBehavior>(set_behavior) },
+        // SAFETY: the export accepts the documented capture setting flag.
+        set_capture_hidden: unsafe {
+            std::mem::transmute::<*mut c_void, PanelSetCaptureHidden>(set_capture_hidden)
+        },
         set_queue_view: unsafe { set_queue_view_symbol(module)? },
         hide_for_queue_paste: unsafe { symbol(module, b"vpaste_winui_hide_for_queue_paste\0")? },
         refresh_tags: unsafe { symbol(module, b"vpaste_winui_refresh_tags\0")? },
@@ -566,6 +578,10 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
     {
         shutdown();
         return Err(error);
+    }
+    // Before the first show. The panel still works without it, so a failure is only logged.
+    if let Err(error) = set_capture_hidden(crate::config::get().hide_in_screen_capture) {
+        log::warn!("Failed to apply the capture setting to the WinUI windows: {error}");
     }
     let _ = APP.set(app.clone());
     app.listen_any("listen_new_clipboard", |event| {
@@ -954,6 +970,19 @@ pub(crate) fn set_queue_view(active: bool) -> Result<(), String> {
     // SAFETY: the DLL marshals the view switch to its dedicated WinUI thread.
     check_hresult("queue-view update", unsafe {
         (panel.set_queue_view)(active)
+    })
+}
+
+pub(crate) fn ready() -> bool {
+    api().is_ok()
+}
+
+/// Applies to the open native windows and to those opened later.
+pub(crate) fn set_capture_hidden(hidden: bool) -> Result<(), String> {
+    let panel = api()?;
+    // SAFETY: the DLL marshals the setting to its dedicated WinUI thread.
+    check_hresult("capture-setting update", unsafe {
+        (panel.set_capture_hidden)(hidden)
     })
 }
 
@@ -2226,6 +2255,13 @@ async fn query_card(
                     }
                     if info.kind == "single-preview" && !info.preview_path.is_empty() {
                         media_path = Some(info.preview_path.clone());
+                    } else if !info.exists
+                        && file_count == 1
+                        && crate::is_image_preview_extension(&info.extension)
+                        && !info.display_path.is_empty()
+                    {
+                        // 缺失单图 File 同样走受控媒体通道，统一产出 Level 2 SourceMissing 占位（禁 Retry）。
+                        media_path = Some(info.display_path.clone());
                     }
                     info.paths
                         .iter()
@@ -2644,6 +2680,60 @@ mod tests {
     #[test]
     #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
     fn native_shell_parity() {
+        let _app_data_guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let poster_root = tempfile::tempdir().expect("create isolated tempdir for GIF poster");
+        let previous_app_data = {
+            let mut slot = crate::GLOBAL_APP_DATA_DIR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.replace(poster_root.path().to_string_lossy().into_owned())
+        };
+        struct RestorePosterEnv {
+            previous_app_data: Option<String>,
+        }
+        impl Drop for RestorePosterEnv {
+            fn drop(&mut self) {
+                std::env::remove_var("VPASTE_WINUI_PR1_GIF_POSTER_PATH");
+                let mut slot = crate::GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = self.previous_app_data.take();
+            }
+        }
+        let _restore_poster_env = RestorePosterEnv { previous_app_data };
+
+        // 在隔离目录构造双帧红/蓝不透明 GIF，经真实 Rust media_resources 生成静态 PNG 海报传给 WinUI 自测 3405。
+        let gif_path = poster_root.path().join("isolated-red-blue.gif");
+        {
+            let file = std::fs::File::create(&gif_path).expect("create isolated red/blue GIF");
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                        4,
+                        4,
+                        image::Rgba(rgba),
+                    )))
+                    .expect("encode isolated GIF frame");
+            }
+        }
+        let poster =
+            tauri::async_runtime::block_on(crate::media_resources::resolve_for_card_width(
+                gif_path.to_string_lossy().into_owned(),
+                crate::media_resources::MediaIntent::Card,
+                false,
+                240,
+            ))
+            .expect("resolve isolated GIF card poster via media_resources");
+        assert!(poster.metadata.has_gif_animation());
+        assert!(!poster.asset_path.is_empty());
+        assert!(crate::valid_png_cache_file(std::path::Path::new(
+            &poster.asset_path
+        )));
+        std::env::set_var("VPASTE_WINUI_PR1_GIF_POSTER_PATH", &poster.asset_path);
+
         let result = (|| {
             super::initialize_native(false, true)?;
             let panel = super::api()?;
@@ -3272,8 +3362,8 @@ mod tests {
     }
 
     #[test]
-    fn winui_bridge_v16_pin_summary_and_ocr_inline_switch() {
-        assert_eq!(super::bridge::PROTOCOL_VERSION, 16);
+    fn winui_bridge_pin_summary_and_ocr_inline_switch() {
+        assert_eq!(super::bridge::PROTOCOL_VERSION, 17);
         let parsed: super::bridge::Request = serde_json::from_str(
             r#"{"id":9,"op":"pin","hash":"pin-h","pinned":true,"lastPinned":true,"lastPinnedAt":4444,"lastTime":3333,"lastId":22}"#,
         )

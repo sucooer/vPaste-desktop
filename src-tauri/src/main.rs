@@ -258,7 +258,7 @@ const AUXILIARY_WINDOW_GUTTER: f64 = 8.0;
 #[cfg(not(target_os = "macos"))]
 const TRAY_MENU_WIDTH: i32 = 276;
 #[cfg(not(target_os = "macos"))]
-const TRAY_MENU_HEIGHT: i32 = 184;
+const TRAY_MENU_HEIGHT: i32 = 220;
 const TAB_EDITOR_CONTENT_WIDTH: f64 = 286.0;
 const TAB_EDITOR_DEFAULT_CONTENT_HEIGHT: f64 = 400.0;
 struct TextEditorTarget {
@@ -487,9 +487,27 @@ enum MacosServiceStatus {
     NotFound,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ClipboardHistoryPausePayload {
     paused: bool,
+    /// Set only while a timed pause runs.
+    remaining_minutes: Option<u64>,
+}
+
+impl From<history_pause::PauseView> for ClipboardHistoryPausePayload {
+    fn from(view: history_pause::PauseView) -> Self {
+        match view {
+            history_pause::PauseView::Recording => Self {
+                paused: false,
+                remaining_minutes: None,
+            },
+            history_pause::PauseView::Paused { minutes_left } => Self {
+                paused: true,
+                remaining_minutes: minutes_left,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -5211,12 +5229,85 @@ fn hide_tray_menu(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn resize_tray_menu(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<(), String> {
+    // The options of the timed pause open while the menu is on the screen.
+    #[cfg(target_os = "windows")]
+    let shown = window
+        .is_visible()
+        .unwrap_or(false)
+        .then(|| window.outer_position().ok().zip(window.outer_size().ok()))
+        .flatten();
     ui_text_scale::set_content_size(&window, width as f64, height as f64)?;
+    #[cfg(target_os = "windows")]
+    if let Some((position, before)) = shown {
+        let after = window.outer_size().map_err(|error| error.to_string())?;
+        if let Ok(Some(monitor)) = window.current_monitor() {
+            let y = tray_menu_top_after_resize(
+                (position.y, before.height),
+                after.height,
+                (monitor.position().y, monitor.size().height),
+            );
+            if y != position.y {
+                window
+                    .set_position(tauri::PhysicalPosition::new(position.x, y))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     if ui_text_scale::current() > 1.0 {
         fit_content_window_to_work_area(&window)?;
     }
     Ok(())
+}
+
+/// Keeps the edge next to the taskbar in place when the open menu changes its height, and
+/// keeps the menu on the monitor. The spans are a top edge and a height in physical pixels.
+#[cfg(any(target_os = "windows", test))]
+fn tray_menu_top_after_resize(menu: (i32, u32), height: u32, monitor: (i32, u32)) -> i32 {
+    let (top, bottom) = (i64::from(menu.0), i64::from(menu.0) + i64::from(menu.1));
+    let (start, end) = (
+        i64::from(monitor.0),
+        i64::from(monitor.0) + i64::from(monitor.1),
+    );
+    let height = i64::from(height);
+    let target = if top - start < end - bottom {
+        top
+    } else {
+        bottom - height
+    };
+    target.min(end - height).max(start) as i32
+}
+
+#[cfg(test)]
+mod tray_menu_resize_tests {
+    use super::tray_menu_top_after_resize;
+
+    #[test]
+    fn the_open_menu_grows_away_from_the_taskbar_and_returns() {
+        let monitor = (-1080, 1080);
+        // Taskbar at the bottom: the lower edge stays.
+        let open = tray_menu_top_after_resize((-280, 220), 380, monitor);
+        assert_eq!(open, -440);
+        assert_eq!(tray_menu_top_after_resize((open, 380), 220, monitor), -280);
+        // Taskbar at the top: the upper edge stays.
+        assert_eq!(
+            tray_menu_top_after_resize((-1060, 220), 380, monitor),
+            -1060
+        );
+        assert_eq!(
+            tray_menu_top_after_resize((-1060, 380), 220, monitor),
+            -1060
+        );
+        // Never above or below the monitor.
+        assert_eq!(
+            tray_menu_top_after_resize((-900, 860), 1060, monitor),
+            -1080
+        );
+        assert_eq!(
+            tray_menu_top_after_resize((-280, 220), 2000, monitor),
+            -1080
+        );
+    }
 }
 
 #[tauri::command]
@@ -6459,7 +6550,13 @@ async fn list_running_app_source_options() -> Result<Vec<clipboard::AppSourceOpt
             .await
             .map_err(|err| err.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(clipboard::windows::running_apps::running_app_options)
+            .await
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Ok(Vec::new())
 }
 
@@ -6476,7 +6573,15 @@ async fn app_source_option_for_file(
         .await
         .map_err(|err| err.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            clipboard::windows::running_apps::app_option_for_file(&path)
+        })
+        .await
+        .map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
         Ok(None)
@@ -6754,13 +6859,30 @@ fn build_file_preview_info(content: String) -> Result<FilePreviewInfo, String> {
     } else {
         String::new()
     };
+    // 红线 09：此处处于 MEDIA_WORK（2 许可）信号量之外，严禁对整个 .gif 执行同步全量逐帧解码；
+    // 仅做 O(1) 轻量文件头尺寸读取（GIF 走 13 字节轻读头，其余普通图片走文件头尺寸读取），
+    // 完整的 GIF 帧分类与四维分级统一留待 resolve_for_card_width 在 MEDIA_WORK 限流内完成。
     let image_dimensions = if !preview_path.is_empty() {
-        image_preview::metadata_for_path(&preview_path)
-            .ok()
-            .filter(|metadata| {
-                !metadata.preview_limited && metadata.width > 0 && metadata.height > 0
-            })
-            .map(|metadata| (metadata.width, metadata.height))
+        if lower_extension == "gif" {
+            gif_inspect::peek_gif_header_from_file(Path::new(&preview_path))
+                .ok()
+                .flatten()
+        } else if history_store::file_len(&preview_path)
+            .is_ok_and(|len| len <= image_preview::CARD_PREVIEW_MAX_SOURCE_BYTES)
+        {
+            image::image_dimensions(&preview_path)
+                .ok()
+                .filter(|&(width, height)| {
+                    width > 0
+                        && height > 0
+                        && width <= image_preview::CARD_PREVIEW_MAX_DIMENSION
+                        && height <= image_preview::CARD_PREVIEW_MAX_DIMENSION
+                        && u64::from(width).saturating_mul(u64::from(height))
+                            <= image_preview::CARD_PREVIEW_MAX_PIXELS
+                })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -11054,7 +11176,15 @@ fn plain_cache_file_matches_bytes(path: &Path, bytes: &[u8]) -> bool {
 }
 
 fn valid_png_cache_file(path: &Path) -> bool {
-    image::image_dimensions(path).is_ok()
+    // 在 Automatic 预算内完整解码校验缓存 PNG 像素流，避免头完好但 IDAT 截断/损坏的缓存文件被误判有效导致白卡。
+    let Ok(bytes) = clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+    else {
+        return false;
+    };
+    if !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)) {
+        return false;
+    }
+    clipboard_budget::decode_image(&bytes, clipboard_budget::ImageOperation::Automatic).is_ok()
 }
 
 fn publish_image_cache_file(
@@ -11109,21 +11239,22 @@ fn image_preview_asset_path(path: &str) -> Result<String, String> {
 }
 
 fn image_preview_asset_from_bytes(path: &str, bytes: &[u8]) -> Result<String, String> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
 
-    let extension = image_extension_from_bytes(&bytes);
-    let mut hasher = DefaultHasher::new();
-    "preview-asset-v3".hash(&mut hasher);
-    path.hash(&mut hasher);
-    // The URL must change even when an edited file retains the same byte length.
-    bytes.hash(&mut hasher);
+    let extension = image_extension_from_bytes(bytes);
+    let mut hasher = Sha256::new();
+    hasher.update(b"preview-asset-v4");
+    hasher.update((path.len() as u64).to_le_bytes());
+    hasher.update(path.as_bytes());
+    // 使用 SHA-256 内容摘要命名受控预览副本，彻底封堵同长度同 mtime 原位修改命中旧路径。
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
     let cache_dir = PathBuf::from(app_runtime_dir(&["image_preview_cache"]));
     fs::create_dir_all(&cache_dir).map_err(|err| err.to_string())?;
-    let cache_path = cache_dir.join(format!("{:x}.{}", hasher.finish(), extension));
-    if !plain_cache_file_matches_bytes(&cache_path, &bytes) {
-        publish_image_cache_file(&cache_path, &bytes, |candidate| {
-            plain_cache_file_matches_bytes(candidate, &bytes)
+    let cache_path = cache_dir.join(format!("{}.{}", hex::encode(hasher.finalize()), extension));
+    if !plain_cache_file_matches_bytes(&cache_path, bytes) {
+        publish_image_cache_file(&cache_path, bytes, |candidate| {
+            plain_cache_file_matches_bytes(candidate, bytes)
         })?;
     }
     Ok(cache_path.to_string_lossy().to_string())
@@ -11311,12 +11442,30 @@ mod image_cache_tests {
 
         let cache_path = image_metadata_cache_path(&source).unwrap();
         assert!(cache_path.exists());
-        fs::write(&cache_path, r#"{"width":9,"height":8,"isGif":true}"#).unwrap();
+        // 写入符合当前 schemaVersion=2 的缓存应命中持久化读取。
+        fs::write(
+            &cache_path,
+            format!(
+                r#"{{"schemaVersion":2,"width":9,"height":8,"isGif":false,"isAnimatedGif":false,"frameCount":1,"allFramesVerified":false,"previewTier":"staticImage","degradeReason":"none","sourceBytes":{},"previewLimited":false,"animationLimited":false}}"#,
+                png.len()
+            ),
+        )
+        .unwrap();
 
         let cached = history_image_metadata_for_path(&source).unwrap();
         assert_eq!(cached.width, 9);
         assert_eq!(cached.height, 8);
-        assert!(cached.is_gif);
+        assert!(!cached.is_gif);
+
+        // 写入缺少 schemaVersion 的旧版 v7 缓存必须强制全量重算并回写 schemaVersion=2。
+        fs::write(&cache_path, r#"{"width":9,"height":8,"isGif":true}"#).unwrap();
+        let recomputed = history_image_metadata_for_path(&source).unwrap();
+        assert_eq!(
+            recomputed.schema_version,
+            image_preview::HISTORY_IMAGE_METADATA_SCHEMA_VERSION
+        );
+        assert_eq!((recomputed.width, recomputed.height), (3, 2));
+        assert!(!recomputed.is_gif);
     }
 
     #[test]
@@ -12392,6 +12541,25 @@ fn finish_macos_write(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn finder_gif_file(intent: ImageWriteIntent, bundle: Option<&str>, animated: bool) -> bool {
+    animated
+        && matches!(intent, ImageWriteIntent::AutoPaste {})
+        && bundle == Some("com.apple.finder")
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_finder_auto_paste_should_materialize_an_animated_gif() {
+    let finder = Some("com.apple.finder");
+    let paste = ImageWriteIntent::AutoPaste {};
+    assert!(finder_gif_file(paste, finder, true));
+    assert!(!finder_gif_file(paste, finder, false));
+    assert!(!finder_gif_file(ImageWriteIntent::CopyOnly, finder, true));
+    assert!(!finder_gif_file(paste, Some("com.microsoft.Excel"), true));
+    assert!(!finder_gif_file(paste, None, true));
+}
+
 fn copy_with_rich_meta(
     app: tauri::AppHandle,
     item: String,
@@ -12441,6 +12609,31 @@ fn copy_with_rich_meta(
     };
 
     if item_type == "Image" {
+        #[cfg(target_os = "macos")]
+        if let (ImageWriteIntent::AutoPaste {}, Some(pid)) = (intent, target_pid) {
+            use cocoa::appkit::NSRunningApplication;
+            use cocoa::base::{id, nil};
+            use objc::{msg_send, sel, sel_impl};
+            let bundle = objc::rc::autoreleasepool(|| unsafe {
+                let target = id::runningApplicationWithProcessIdentifier(nil, pid);
+                if target == nil {
+                    return None;
+                }
+                nsstring_to_string(msg_send![target, bundleIdentifier])
+            });
+            // Finder picks TIFF over GIF when offered both image representations.
+            if finder_gif_file(
+                intent,
+                bundle.as_deref(),
+                image_preview::metadata_for_path(&item)?.is_gif,
+            ) {
+                let file = materialize_native_drag_image(&item)?;
+                require_macos_paste_target(pid, true)?;
+                mark_internal();
+                copy_files_to_macos_pasteboard(&[file])?;
+                return finish_macos_write(write, target_pid);
+            }
+        }
         let _decode_guard = image_preview::decode_lock()?;
         info!("Copying image from path: {}", item);
         #[cfg(target_os = "windows")]
@@ -12806,7 +12999,7 @@ async fn copy_history_item(
 fn simulate_paste_shortcut(
     target_pid: Option<i32>,
     change_count: isize,
-    session: Option<u64>,
+    session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -12841,8 +13034,11 @@ fn simulate_paste_shortcut(
                 return Err("Accessibility permission is required to paste".into());
             }
             require_macos_paste_target(pid, false)?;
-            if let Some(session) = session {
+            if let Some((session, focus)) = session {
                 native_panel::require_closed_session(session)?;
+                if !native_panel::focus_matches(focus, native_panel::paste_focus(pid)) {
+                    return Err(macos_paste_target_lost());
+                }
             }
             require_macos_write(change_count, *internal, pasteboard_change_count())
         },
@@ -14786,7 +14982,7 @@ fn paste_to_target(
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
     #[cfg(any(target_os = "macos", target_os = "windows"))] receipt: CopyReceipt,
-    #[cfg(target_os = "macos")] session: Option<u64>,
+    #[cfg(target_os = "macos")] session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     let run = || -> Result<(), String> {
@@ -14806,7 +15002,7 @@ fn paste_to_target(
 
         // Wait for window to hide and focus to restore
         #[cfg(target_os = "macos")]
-        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
+        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session.map(|(id, _)| id));
         #[cfg(not(target_os = "macos"))]
         let pre_restore_delay_ms = 120;
         if pre_restore_delay_ms > 0 {
@@ -14834,7 +15030,7 @@ fn paste_to_target(
         #[cfg(target_os = "macos")]
         {
             let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
-            if let Some(session) = session {
+            if let Some((session, _)) = session {
                 native_panel::require_closed_session(session)?;
             }
             if macos_recorded_paste_target() != Some(pid) {
@@ -15327,25 +15523,30 @@ fn sync_tray_theme_for_mode(_app: &tauri::AppHandle, _theme_mode: &str) {}
 
 fn show_clipboard_history_paused(app: &tauri::AppHandle, paused: bool) {
     update_tray_appearance(app, paused);
+    emit_clipboard_history_pause(app);
+}
+
+fn emit_clipboard_history_pause(app: &tauri::AppHandle) {
     let _ = app.emit(
         "clipboard-history-pause-changed",
-        ClipboardHistoryPausePayload { paused },
+        get_clipboard_history_pause(),
     );
 }
 
 #[tauri::command]
-fn get_clipboard_history_paused() -> bool {
-    CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst)
+fn get_clipboard_history_pause() -> ClipboardHistoryPausePayload {
+    history_pause::view().into()
+}
+
+#[tauri::command]
+fn pause_clipboard_history_for(app: tauri::AppHandle, minutes: u64) -> Result<(), String> {
+    history_pause::pause_for(&app, history_pause::offered_duration(minutes)?);
+    Ok(())
 }
 
 #[tauri::command]
 fn set_clipboard_history_paused(app: tauri::AppHandle, paused: bool) -> Result<bool, String> {
     Ok(history_pause::set_paused(&app, paused))
-}
-
-#[tauri::command]
-fn toggle_clipboard_history_paused(app: tauri::AppHandle) -> Result<bool, String> {
-    Ok(history_pause::toggle(&app))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -17428,9 +17629,9 @@ fn main() {
             test_room::open_test_room_office_fixtures,
             get_onboarding_permission_status,
             enable_onboarding_background_service,
-            get_clipboard_history_paused,
+            get_clipboard_history_pause,
             set_clipboard_history_paused,
-            toggle_clipboard_history_paused,
+            pause_clipboard_history_for,
             app_updater::get_update_state,
             app_updater::check_for_app_update,
             app_updater::prepare_app_update,
