@@ -1,11 +1,12 @@
 import * as React from "react";
-import { Avatar, Box, Button, ButtonGroup, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton, List, ListItem, ListItemText, Menu, MenuItem, Stack, Switch, Typography } from "@mui/material";
+import { Alert, Avatar, Box, Button, ButtonGroup, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton, List, ListItem, ListItemText, Menu, MenuItem, Stack, Switch, Tooltip, Typography } from "@mui/material";
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import AutoDeleteOutlinedIcon from "@mui/icons-material/AutoDeleteOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import FileDownloadIcon from "@mui/icons-material/FileDownloadOutlined";
 import FileUploadIcon from "@mui/icons-material/FileUploadOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import { error } from "@tauri-apps/plugin-log";
 import { displayAppSource, type AppSourceOption } from "../../clipboard/appSource";
 import { isMacPlatform, isWindowsPlatform } from "../../shortcutDisplay";
@@ -31,6 +32,9 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
     const [chosenAppSources, setChosenAppSources] = React.useState<AppSourceOption[]>([]);
     const [choosingApp, setChoosingApp] = React.useState(false);
     const [privacyAppsError, setPrivacyAppsError] = React.useState<string | null>(null);
+    const [privacyAppsLoadError, setPrivacyAppsLoadError] = React.useState<string | null>(null);
+    const [securitySaveError, setSecuritySaveError] = React.useState<string | null>(null);
+    const [securitySaving, setSecuritySaving] = React.useState(false);
     const [privacyAppsDraft, setPrivacyAppsDraft] = React.useState<string[]>(Array.isArray(config.ignored_app_sources) ? config.ignored_app_sources : []);
     const [privacyAppsSaving, setPrivacyAppsSaving] = React.useState(false);
     const [privacyAppsLoading, setPrivacyAppsLoading] = React.useState(false);
@@ -64,19 +68,29 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
 
     const loadRecentAppSources = React.useCallback(async () => {
         setPrivacyAppsLoading(true);
+        let loadFailure: unknown = null;
         try {
             await Promise.all([
                 bridge.invoke<AppSourceOption[]>('list_recent_app_source_options', { days: 30 })
                     .then(setRecentAppSources)
-                    .catch(e => error(`Failed to load recent app sources: ${e}`)),
+                    .catch(e => {
+                        loadFailure ??= e;
+                        error(`Failed to load recent app sources: ${e}`);
+                    }),
                 canChooseApps && bridge.invoke<AppSourceOption[]>('list_running_app_source_options')
                     .then(setRunningAppSources)
-                    .catch(e => error(`Failed to load running apps: ${e}`)),
+                    .catch(e => {
+                        loadFailure ??= e;
+                        error(`Failed to load running apps: ${e}`);
+                    }),
             ]);
+            setPrivacyAppsLoadError(
+                loadFailure ? t("clipboard.actionFailed", { error: loadFailure instanceof Error ? loadFailure.message : String(loadFailure) }) : null
+            );
         } finally {
             setPrivacyAppsLoading(false);
         }
-    }, [bridge, canChooseApps]);
+    }, [bridge, canChooseApps, t]);
 
     React.useEffect(() => {
         loadRecentAppSources();
@@ -320,8 +334,33 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
 
     const handleOpenPrivacyManager = () => {
         setPrivacyAppsError(null);
+        setPrivacyAppsLoadError(null);
         setPrivacyManagerOpen(true);
         void loadRecentAppSources();
+    };
+
+    const handleClosePrivacyManager = () => {
+        // 保存期间禁止误关弹窗，避免正在进行的配置提交报错被清空遗漏。
+        if (privacyAppsSaving) return;
+        setPrivacyManagerOpen(false);
+    };
+
+    const handleSecurityToggleSave = async (
+        field: "sensitive_content_protection" | "hide_in_screen_capture",
+        checked: boolean,
+        label: string,
+    ) => {
+        if (securitySaving) return;
+        setSecuritySaveError(null);
+        setSecuritySaving(true);
+        try {
+            await onSave({ ...config, [field]: checked });
+        } catch (e) {
+            error(`Failed to change ${label} setting: ${e}`);
+            setSecuritySaveError(t("clipboard.actionFailed", { error: e instanceof Error ? e.message : String(e) }));
+        } finally {
+            setSecuritySaving(false);
+        }
     };
 
     const managedPrivacyApps: AppSourceOption[] = [
@@ -364,9 +403,13 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                             />
                             <Switch
                                 checked={config.sensitive_content_protection}
+                                disabled={securitySaving}
                                 onChange={event => {
-                                    void onSave({ ...config, sensitive_content_protection: event.target.checked })
-                                        .catch(e => error(`Failed to change sensitive content protection setting: ${e}`));
+                                    void handleSecurityToggleSave(
+                                        "sensitive_content_protection",
+                                        event.target.checked,
+                                        "sensitive content protection",
+                                    );
                                 }}
                                 inputProps={{
                                     "aria-labelledby": "settings-sensitive-protection-label",
@@ -381,16 +424,58 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                             <ListItem>
                                 <div className={styles["data-toggle-row"]}>
                                     <ListItemText
-                                        primary={t("settings.hideInScreenCapture")}
-                                        secondary={t(isWindowsPlatform() ? "settings.hideInScreenCapture.descWin" : "settings.hideInScreenCapture.desc")}
-                                        primaryTypographyProps={{ id: "settings-hide-in-screen-capture-label" }}
+                                        primary={(
+                                            <span className={styles["setting-label-with-info"]}>
+                                                <span id="settings-hide-in-screen-capture-label">
+                                                    {t("settings.hideInScreenCapture")}
+                                                </span>
+                                                <Tooltip
+                                                    describeChild
+                                                    title={(
+                                                        <div className={styles["setting-info-tooltip-body"]}>
+                                                            {t(isWindowsPlatform() ? "settings.hideInScreenCapture.infoWin" : "settings.hideInScreenCapture.infoMac")
+                                                                .split("\n")
+                                                                .filter(Boolean)
+                                                                .map(line => (
+                                                                    <div key={line} className={styles["setting-info-tooltip-item"]}>
+                                                                        {line}
+                                                                    </div>
+                                                                ))}
+                                                        </div>
+                                                    )}
+                                                    arrow
+                                                    placement="top"
+                                                    enterDelay={150}
+                                                    slotProps={{
+                                                        tooltip: { className: styles["setting-info-tooltip"] },
+                                                        arrow: { className: styles["setting-info-tooltip-arrow"] },
+                                                    }}
+                                                >
+                                                    <IconButton
+                                                        size="small"
+                                                        className={styles["setting-info-button"]}
+                                                        aria-label={t("settings.hideInScreenCapture.infoAria")}
+                                                        onClick={event => event.stopPropagation()}
+                                                        onMouseDown={event => event.stopPropagation()}
+                                                    >
+                                                        <InfoOutlinedIcon className={styles["setting-info-icon"]} />
+                                                    </IconButton>
+                                                </Tooltip>
+                                            </span>
+                                        )}
+                                        secondary={t("settings.hideInScreenCapture.desc")}
+                                        primaryTypographyProps={{ component: "div" }}
                                         secondaryTypographyProps={{ id: "settings-hide-in-screen-capture-description" }}
                                     />
                                     <Switch
                                         checked={config.hide_in_screen_capture}
+                                        disabled={securitySaving}
                                         onChange={event => {
-                                            void onSave({ ...config, hide_in_screen_capture: event.target.checked })
-                                                .catch(e => error(`Failed to change screen capture setting: ${e}`));
+                                            void handleSecurityToggleSave(
+                                                "hide_in_screen_capture",
+                                                event.target.checked,
+                                                "screen capture",
+                                            );
                                         }}
                                         inputProps={{
                                             "aria-labelledby": "settings-hide-in-screen-capture-label",
@@ -398,6 +483,20 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                         }}
                                     />
                                 </div>
+                            </ListItem>
+                            <Divider component="li" />
+                        </>
+                    )}
+                    {securitySaveError && (
+                        <>
+                            <ListItem>
+                                <Alert
+                                    severity="error"
+                                    onClose={() => setSecuritySaveError(null)}
+                                    sx={{ width: "100%" }}
+                                >
+                                    {securitySaveError}
+                                </Alert>
                             </ListItem>
                             <Divider component="li" />
                         </>
@@ -431,7 +530,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                         <List component="div" role="list" dense disablePadding className={styles["privacy-app-list"]}>
                                             <AnimatePresence mode="sync" initial={false}>
                                                 {ignoredAppSources.map(source => {
-                                                    const option = appSourceMap.get(source);
+                                                    const option = appSourceMap.get(sourceKey(source));
                                                     return (
                                                         <m.div
                                                             key={source}
@@ -602,7 +701,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
             </Box>
             <Dialog
                 open={privacyManagerOpen}
-                onClose={() => setPrivacyManagerOpen(false)}
+                onClose={handleClosePrivacyManager}
                 fullWidth
                 maxWidth="xs"
                 aria-labelledby="privacy-manager-title"
@@ -610,7 +709,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
             >
                 <DialogTitle id="privacy-manager-title" className={styles["privacy-manager-title"]}>
                     {t("settings.privacyApps.manage")}
-                    <IconButton aria-label={t("common.close")} onClick={() => setPrivacyManagerOpen(false)} size="small">
+                    <IconButton aria-label={t("common.close")} onClick={handleClosePrivacyManager} disabled={privacyAppsSaving} size="small">
                         <CloseIcon fontSize="small" />
                     </IconButton>
                 </DialogTitle>
@@ -656,6 +755,26 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                         })}
                                     </List>
                                 </m.div>
+                            ) : privacyAppsLoadError ? (
+                                <m.div
+                                    key="privacy-manager-load-error"
+                                    variants={fadeMotion}
+                                    initial="initial"
+                                    animate="animate"
+                                    exit="exit"
+                                    data-motion-preset="fade"
+                                >
+                                    <Alert
+                                        severity="error"
+                                        action={(
+                                            <Button color="inherit" size="small" onClick={() => void loadRecentAppSources()}>
+                                                {t("settings.updateRetry")}
+                                            </Button>
+                                        )}
+                                    >
+                                        {privacyAppsLoadError}
+                                    </Alert>
+                                </m.div>
                             ) : (
                                 <m.div
                                     key="privacy-manager-empty"
@@ -666,10 +785,23 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                     exit="exit"
                                     data-motion-preset="fade"
                                 >
-                                    {t("settings.privacyApps.noOptions")}
+                                    {t(isMacPlatform() ? "settings.privacyApps.helpMac"
+                                        : isWindowsPlatform() ? "settings.privacyApps.helpWin" : "settings.privacyApps.noOptions")}
                                 </m.div>
                             )}
                         </AnimatePresence>
+                        {!privacyAppsLoading && managedPrivacyApps.length > 0 && privacyAppsLoadError && (
+                            <Alert
+                                severity="error"
+                                action={(
+                                    <Button color="inherit" size="small" onClick={() => void loadRecentAppSources()}>
+                                        {t("settings.updateRetry")}
+                                    </Button>
+                                )}
+                            >
+                                {privacyAppsLoadError}
+                            </Alert>
+                        )}
                         {!privacyAppsLoading && managedPrivacyApps.length > 0 && (
                             <Typography variant="body2" color="text.secondary">
                                 {t(isMacPlatform() ? "settings.privacyApps.helpMac"
@@ -689,7 +821,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                             {t("settings.privacyApps.choose")}
                         </Button>
                     )}
-                    <Button onClick={() => setPrivacyManagerOpen(false)}>{t("common.close")}</Button>
+                    <Button onClick={handleClosePrivacyManager} disabled={privacyAppsSaving}>{t("common.close")}</Button>
                 </DialogActions>
             </Dialog>
             <Menu

@@ -5166,8 +5166,9 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
     const vpaste::winui::LanguageScope language;
     vpaste::winui::UseLanguage(false);
-    const std::string show = R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],
-        "workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,
+    // 足高保锚夹具：屏幕 640x600、锚顶 480，展开 403px 定时暂停菜单仍可严格贴紧锚底 478。
+    const std::string show = R"({"op":"nativeTrayShow","data":{"anchor":[378,480,402,504],
+        "workArea":[0,0,640,540],"monitorArea":[0,0,640,600],"dpiScale":1,
         "paused":false,"theme":"light","textScale":1,"updateReady":false}})";
     stage = 27801;
     require(!g_panel.trayWindow && !IsWindowVisible(g_panel.window));
@@ -5209,18 +5210,144 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     require(IsWindowVisible(popup) && list.GetAt(0).as<Button>().Opacity() == 1 &&
         Automation::AutomationProperties::GetName(list.GetAt(0)) == L"剪贴板记录, 已暂停监听剪贴板");
     stage = 27809;
-    // 托盘菜单顺序：0=Status, 1=Timed, 2..6=暂停选项, 7=Main, 8=Settings, 9=Separator, 10=UpdateRow, 11=Quit。
-    tray.TestOpenTimedPause();
+    // 方案 A 托盘顺序：0=Status, 1=TimedRow(含右侧 ComboBox), 2=Main, 3=Settings, 4=Separator, 5=UpdateRow, 6=Quit。
+    const auto timedRow = list.GetAt(1).as<Grid>();
+    const auto timedSelect = timedRow.Children().GetAt(2).as<ComboBox>();
+    require(timedSelect != nullptr && timedSelect.SelectedIndex() == -1 && timedSelect.Items().Size() == 5);
+    // 依次验证 5/15/30/60 分钟与手动恢复 5 个下拉选项：选中即重置占位、发送对应动作，成功后自动收起托盘。
+    const std::array<std::pair<const wchar_t *, int>, 5> expectedTimedChoices{{
+        {L"pauseFor", 5},
+        {L"pauseFor", 15},
+        {L"pauseFor", 30},
+        {L"pauseFor", 60},
+        {L"pauseUntilResumed", 0},
+    }};
+    for (int idx = 0; idx < static_cast<int>(expectedTimedChoices.size()); ++idx) {
+        if (!IsWindowVisible(popup)) {
+            ApplyResponse(show);
+            co_await NextNativeFrame();
+        }
+        before = requests.size();
+        timedSelect.SelectedIndex(idx);
+        co_await NextNativeFrame();
+        const auto &[expectedArg, expectedMinutes] = expectedTimedChoices[static_cast<std::size_t>(idx)];
+        const auto timedReq = checkRequest(before, expectedArg);
+        const auto chosen = JsonObject::Parse(winrt::to_hstring(requests.back()));
+        // idx=0 承接上一步 paused=true 状态；后续 idx>0 由 show(paused=false) 重新打开。
+        // pauseUntilResumed 不携带 minutes 键，pauseFor 携带对应分钟数。
+        const bool minutesMatch = expectedMinutes > 0
+            ? (chosen.HasKey(L"minutes") && chosen.GetNamedNumber(L"minutes") == expectedMinutes)
+            : !chosen.HasKey(L"minutes");
+        require(timedSelect.SelectedIndex() == -1 &&
+            minutesMatch &&
+            chosen.GetNamedBoolean(L"paused") == (idx == 0));
+        // 上一次暂停变更尚未返回时，状态开关不会再发出第二个请求。
+        before = requests.size(); invoke(0); co_await NextNativeFrame();
+        require(requests.size() == before);
+        finish(timedReq, true);
+        require(!IsWindowVisible(popup));
+    }
+    stage = 278091;
+    // 真实键盘输入全链路验证：聚焦 ComboBox -> Space 展开 -> 模拟 WA_INACTIVE 不误关托盘 -> Down + Enter 选定 15 分钟并关闭。
+    {
+        ApplyResponse(show);
+        co_await NextNativeFrame();
+        HWND trayInputSite = nullptr;
+        EnumChildWindows(popup, [](HWND child, LPARAM result) -> BOOL {
+            wchar_t kind[64]{};
+            if (!GetClassNameW(child, kind, 64) || std::wstring_view{kind} != L"InputSiteWindowClass") return TRUE;
+            *reinterpret_cast<HWND *>(result) = child;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&trayInputSite));
+        require(trayInputSite != nullptr && GetWindowThreadProcessId(trayInputSite, nullptr) == GetCurrentThreadId());
+        const auto activeKeyTarget = [&]() -> HWND {
+            HWND target = trayInputSite;
+            EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+                if (!IsWindowVisible(hwnd)) return TRUE;
+                wchar_t cls[96]{};
+                const auto len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+                if (len > 0 && std::wstring_view{cls, static_cast<std::size_t>(len)} == vpaste::winui::kPopupWindowSiteBridgeClass &&
+                    vpaste::winui::ClassifyPopupOwnership(hwnd) == vpaste::winui::PopupOwnership::NonContent) {
+                    HWND popupInput = nullptr;
+                    EnumChildWindows(hwnd, [](HWND child, LPARAM res) -> BOOL {
+                        wchar_t kind[64]{};
+                        if (!GetClassNameW(child, kind, 64) || std::wstring_view{kind} != L"InputSiteWindowClass") return TRUE;
+                        *reinterpret_cast<HWND *>(res) = child;
+                        return FALSE;
+                    }, reinterpret_cast<LPARAM>(&popupInput));
+                    if (popupInput) {
+                        *reinterpret_cast<HWND *>(param) = popupInput;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&target));
+            return target;
+        };
+        const auto sendTrayKey = [&](UINT key) -> winrt::Windows::Foundation::IAsyncAction {
+            const HWND target = activeKeyTarget();
+            const bool extended = key == VK_DOWN || key == VK_UP || key == VK_HOME || key == VK_END;
+            const auto bits = 1u | (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | (extended ? (1u << 24) : 0u);
+            winrt::check_bool(PostMessageW(target, WM_KEYDOWN, key, static_cast<LPARAM>(bits)));
+            co_await NextNativeFrame();
+            winrt::check_bool(PostMessageW(target, WM_KEYUP, key, static_cast<LPARAM>(bits | (3u << 30))));
+            co_await NextNativeFrame();
+        };
+        require(timedSelect.Focus(FocusState::Keyboard));
+        co_await NextNativeFrame();
+        co_await sendTrayKey(VK_SPACE);
+        for (int frame = 0; frame < 15 && !timedSelect.IsDropDownOpen(); ++frame) co_await NextNativeFrame();
+        stage = 278092;
+        require(timedSelect.IsDropDownOpen());
+        // 验证下拉展开期间：激活切至自有 PopupWindowSiteBridge 不误关托盘，而切至明确的非自有外部窗口（g_panel.window）立即关闭下拉并收起托盘。
+        HWND ownedPopupHwnd = nullptr;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+            if (!IsWindowVisible(hwnd)) return TRUE;
+            wchar_t cls[96]{};
+            const auto len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+            if (len > 0 && std::wstring_view{cls, static_cast<std::size_t>(len)} == vpaste::winui::kPopupWindowSiteBridgeClass &&
+                vpaste::winui::ClassifyPopupOwnership(hwnd) == vpaste::winui::PopupOwnership::NonContent) {
+                *reinterpret_cast<HWND *>(param) = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ownedPopupHwnd));
+        require(ownedPopupHwnd != nullptr);
+        SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(ownedPopupHwnd));
+        require(IsWindowVisible(popup) && timedSelect.IsDropDownOpen());
+        SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, 0);
+        require(IsWindowVisible(popup) && timedSelect.IsDropDownOpen());
+        // 收到非自有外部窗口激活时，必须同步关闭下拉并收起托盘窗。
+        SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(g_panel.window));
+        co_await NextNativeFrame();
+        require(!IsWindowVisible(popup) && !timedSelect.IsDropDownOpen());
+        // 重新打开托盘并走完 Space -> Down -> Return 键盘选定 15 分钟全链路。
+        ApplyResponse(show);
+        co_await NextNativeFrame();
+        require(timedSelect.Focus(FocusState::Keyboard));
+        co_await NextNativeFrame();
+        co_await sendTrayKey(VK_SPACE);
+        for (int frame = 0; frame < 15 && !timedSelect.IsDropDownOpen(); ++frame) co_await NextNativeFrame();
+        require(timedSelect.IsDropDownOpen());
+        // Space 展开下拉框后默认焦点位于第 0 项（5 分钟），按 1 次 Down 移至第 1 项（15 分钟）后 Enter 确认。
+        stage = 278093;
+        before = requests.size();
+        co_await sendTrayKey(VK_DOWN);
+        co_await sendTrayKey(VK_RETURN);
+        for (int frame = 0; frame < 15 && requests.size() == before; ++frame) co_await NextNativeFrame();
+        stage = 278094;
+        const auto kbReq = checkRequest(before, L"pauseFor");
+        const auto kbChosen = JsonObject::Parse(winrt::to_hstring(requests.back()));
+        std::fprintf(stderr, "WinUI tray ComboBox keyboard result: minutes=%.0f selected=%d\n",
+            kbChosen.GetNamedNumber(L"minutes"), timedSelect.SelectedIndex());
+        require(kbChosen.GetNamedNumber(L"minutes") == 15 && timedSelect.SelectedIndex() == -1);
+        finish(kbReq, true);
+        require(!IsWindowVisible(popup));
+        std::fprintf(stderr, "WinUI tray ComboBox keyboard + WA_INACTIVE guard passed: minutes=15\n");
+    }
+    ApplyResponse(show);
+    co_await NextNativeFrame();
     before = requests.size(); invoke(3); co_await NextNativeFrame();
-    const auto timed = checkRequest(before, L"pauseFor");
-    const auto chosen = JsonObject::Parse(winrt::to_hstring(requests.back()));
-    require(chosen.GetNamedNumber(L"minutes") == 15 && chosen.GetNamedBoolean(L"paused"));
-    // 上一次暂停变更尚未返回时，状态开关不会再发出第二个请求。
-    before = requests.size(); invoke(0); co_await NextNativeFrame();
-    require(requests.size() == before);
-    finish(timed, true);
-    require(IsWindowVisible(popup) && list.GetAt(3).as<Button>().Visibility() == Visibility::Collapsed);
-    before = requests.size(); invoke(8); co_await NextNativeFrame();
     const auto settings = checkRequest(before, L"settings");
     const auto position = JsonObject::Parse(winrt::to_hstring(requests.back()));
     RECT bounds{};
@@ -5229,7 +5356,7 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
         position.GetNamedNumber(L"y") == (bounds.top + bounds.bottom) / 2);
     finish(settings, false);
     require(IsWindowVisible(popup));
-    before = requests.size(); invoke(7); co_await NextNativeFrame();
+    before = requests.size(); invoke(2); co_await NextNativeFrame();
     finish(checkRequest(before, L"showMain"), true);
     require(!IsWindowVisible(popup));
     stage = 27810;
@@ -5240,14 +5367,225 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     // The opening callback can belong to the shell, not the dock window.
     SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, 0);
     require(!IsWindowVisible(popup) && !IsWindowVisible(g_panel.window) && tray.Handle() == popup);
-    // The capture setting reaches the panel window but never the tray menu.
+    // 硬断言防截屏生效且托盘窗及托盘展开的 ComboBox 下拉框均严格保持 WDA_NONE（红线 3）。
     const bool savedCaptureHidden = vpaste::winui::g_captureHidden;
-    const bool captureApplied = vpaste::winui::SetCaptureHidden(true);
+    DWORD captureError = 0;
+    const bool captureApplied = vpaste::winui::SetCaptureHidden(true, &captureError);
     DWORD panelAffinity = 0, trayAffinity = 0;
-    require(GetWindowDisplayAffinity(g_panel.window, &panelAffinity) && GetWindowDisplayAffinity(popup, &trayAffinity) &&
-        trayAffinity == vpaste::winui::kWdaNone && (!captureApplied || panelAffinity != vpaste::winui::kWdaNone));
-    require(vpaste::winui::SetCaptureHidden(false) && GetWindowDisplayAffinity(g_panel.window, &panelAffinity) &&
-        panelAffinity == vpaste::winui::kWdaNone);
+    const BOOL gotPanelAffinity = GetWindowDisplayAffinity(g_panel.window, &panelAffinity);
+    const BOOL gotTrayAffinity = GetWindowDisplayAffinity(popup, &trayAffinity);
+    if (!captureApplied || captureError != 0 || !gotPanelAffinity || !gotTrayAffinity ||
+        panelAffinity == vpaste::winui::kWdaNone || trayAffinity != vpaste::winui::kWdaNone) {
+        std::fprintf(stderr,
+            "WinUI tray capture check failed: applied=%d err=%lu gotPanel=%d panelAff=0x%lx gotTray=%d trayAff=0x%lx\n",
+            captureApplied ? 1 : 0, static_cast<unsigned long>(captureError),
+            gotPanelAffinity ? 1 : 0, static_cast<unsigned long>(panelAffinity),
+            gotTrayAffinity ? 1 : 0, static_cast<unsigned long>(trayAffinity));
+    }
+    require(captureApplied && captureError == 0 &&
+        gotPanelAffinity && gotTrayAffinity &&
+        panelAffinity != vpaste::winui::kWdaNone &&
+        trayAffinity == vpaste::winui::kWdaNone);
+    // 开启防截屏时打开托盘 ComboBox 下拉弹窗，并再主动同步一次全线程防截屏状态，验证归属托盘的 PopupWindowSiteBridge 严格保持 WDA_NONE。
+    ApplyResponse(show);
+    co_await NextNativeFrame();
+    timedSelect.IsDropDownOpen(true);
+    co_await NextNativeFrame();
+    co_await NextNativeFrame();
+    (void)vpaste::winui::ApplyCapturePrivacyToOpenWindows();
+    co_await NextNativeFrame();
+    int trayOwnedPopups = 0;
+    bool trayPopupProtected = false;
+    struct TrayPopupCheck {
+        int *count;
+        bool *protectedFlag;
+    } trayPopupCheck{&trayOwnedPopups, &trayPopupProtected};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+        auto *check = reinterpret_cast<TrayPopupCheck *>(param);
+        wchar_t cls[96]{};
+        const auto len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+        if (len > 0 && std::wstring_view{cls, static_cast<std::size_t>(len)} == vpaste::winui::kPopupWindowSiteBridgeClass &&
+            vpaste::winui::ClassifyPopupOwnership(hwnd) == vpaste::winui::PopupOwnership::NonContent) {
+            ++(*check->count);
+            DWORD affinity = 0;
+            if (GetWindowDisplayAffinity(hwnd, &affinity) != FALSE && affinity != vpaste::winui::kWdaNone) {
+                *check->protectedFlag = true;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&trayPopupCheck));
+    std::fprintf(stderr,
+        "WinUI tray dropdown capture privacy check: trayOwnedPopups=%d trayPopupProtected=%d trayAff=0x%lx\n",
+        trayOwnedPopups, trayPopupProtected ? 1 : 0, static_cast<unsigned long>(trayAffinity));
+    require(!trayPopupProtected &&
+        GetWindowDisplayAffinity(popup, &trayAffinity) && trayAffinity == vpaste::winui::kWdaNone);
+    timedSelect.IsDropDownOpen(false);
+    SendMessageW(popup, WM_CLOSE, 0, 0);
+    co_await NextNativeFrame();
+    stage = 27811;
+    // 验证归属主面板的独立 XAML 浮层（高度 440 DIP 突破 302 DIP 停靠栏边界，强制 WinUI 3 展示独立顶层
+    // PopupWindowSiteBridge）在 BindContentFlyoutPrivacy 下自动获得非 WDA_NONE 亲和性，
+    // 绝不误伤托盘窗，且关闭防截屏开关时同步实时撤销至 WDA_NONE。
+    SetVisible(true, true, false);
+    for (int frame = 0; frame < 60 && !IsWindowVisible(g_panel.window); ++frame) {
+        co_await NextNativeFrame();
+    }
+    require(IsWindowVisible(g_panel.window) != FALSE);
+    co_await AwaitNativeLoaded(g_panel.addTag);
+    Flyout overflowFlyout;
+    overflowFlyout.ShouldConstrainToRootBounds(false);
+    overflowFlyout.Placement(Controls::Primitives::FlyoutPlacementMode::Bottom);
+    Border overflowBody;
+    overflowBody.Width(260);
+    overflowBody.Height(440);
+    overflowFlyout.Content(overflowBody);
+    vpaste::winui::BindContentFlyoutPrivacy(overflowFlyout);
+    overflowFlyout.ShowAt(g_panel.addTag);
+    co_await NextNativeFrame();
+    co_await AwaitNativeLoaded(overflowBody);
+    co_await NextNativeFrame();
+    co_await NextNativeFrame();
+    require(overflowFlyout.IsOpen());
+    bool foundProtectedPopup = false;
+    bool foundUnprotectedOwnedPopup = false;
+    bool foundVisibleProtectedPopup = false;
+    bool foundVisibleUnprotectedPopup = false;
+    int ownedPopupCount = 0;
+    int visiblePopupCount = 0;
+    DWORD protectedPopupAffinity = 0;
+    struct PopupCheck {
+        bool *foundProtected;
+        bool *foundUnprotected;
+        bool *foundVisibleProtected;
+        bool *foundVisibleUnprotected;
+        int *ownedCount;
+        int *visibleCount;
+        DWORD *protectedAffinity;
+    } popupCheck{&foundProtectedPopup, &foundUnprotectedOwnedPopup,
+        &foundVisibleProtectedPopup, &foundVisibleUnprotectedPopup,
+        &ownedPopupCount, &visiblePopupCount, &protectedPopupAffinity};
+    const auto scanPopups = [&]() {
+        foundProtectedPopup = false;
+        foundUnprotectedOwnedPopup = false;
+        foundVisibleProtectedPopup = false;
+        foundVisibleUnprotectedPopup = false;
+        ownedPopupCount = 0;
+        visiblePopupCount = 0;
+        protectedPopupAffinity = 0;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM param) -> BOOL {
+            auto *check = reinterpret_cast<PopupCheck *>(param);
+            wchar_t cls[96]{};
+            const auto len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+            if (len > 0 && std::wstring_view{cls, static_cast<std::size_t>(len)} == vpaste::winui::kPopupWindowSiteBridgeClass) {
+                const auto ownership = vpaste::winui::ClassifyPopupOwnership(hwnd);
+                if (ownership == vpaste::winui::PopupOwnership::ClipboardContent) {
+                    ++(*check->ownedCount);
+                    const bool isVisible = IsWindowVisible(hwnd) != FALSE;
+                    if (isVisible) ++(*check->visibleCount);
+                    DWORD affinity = 0;
+                    const BOOL got = GetWindowDisplayAffinity(hwnd, &affinity);
+                    if (got != FALSE && affinity != vpaste::winui::kWdaNone) {
+                        *check->foundProtected = true;
+                        if (isVisible) {
+                            *check->foundVisibleProtected = true;
+                            *check->protectedAffinity = affinity;
+                        } else if (*check->protectedAffinity == 0) {
+                            *check->protectedAffinity = affinity;
+                        }
+                    } else {
+                        *check->foundUnprotected = true;
+                        if (isVisible) *check->foundVisibleUnprotected = true;
+                    }
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&popupCheck));
+    };
+    scanPopups();
+    const BOOL gotTrayAfterFlyout = GetWindowDisplayAffinity(popup, &trayAffinity);
+    std::fprintf(stderr,
+        "WinUI flyout capture check (hidden=1): isOpen=%d ownedPopups=%d visiblePopups=%d visibleProtected=%d visibleUnprotected=%d popupAff=0x%lx panelAff=0x%lx trayAff=0x%lx\n",
+        overflowFlyout.IsOpen() ? 1 : 0,
+        ownedPopupCount, visiblePopupCount,
+        foundVisibleProtectedPopup ? 1 : 0, foundVisibleUnprotectedPopup ? 1 : 0,
+        static_cast<unsigned long>(protectedPopupAffinity),
+        static_cast<unsigned long>(panelAffinity),
+        static_cast<unsigned long>(trayAffinity));
+    require(ownedPopupCount >= 1 && visiblePopupCount >= 1 &&
+        foundVisibleProtectedPopup && !foundVisibleUnprotectedPopup &&
+        gotTrayAfterFlyout && trayAffinity == vpaste::winui::kWdaNone);
+    // 浮层保持打开时关闭防截屏开关，验证主面板与独立浮层同步撤销至 WDA_NONE。
+    require(vpaste::winui::SetCaptureHidden(false, &captureError) && captureError == 0 &&
+        GetWindowDisplayAffinity(g_panel.window, &panelAffinity) &&
+        panelAffinity == vpaste::winui::kWdaNone &&
+        GetWindowDisplayAffinity(popup, &trayAffinity) &&
+        trayAffinity == vpaste::winui::kWdaNone);
+    scanPopups();
+    std::fprintf(stderr,
+        "WinUI flyout capture check (hidden=0): ownedPopups=%d visiblePopups=%d protected=%d visibleUnprotected=%d panelAff=0x%lx trayAff=0x%lx\n",
+        ownedPopupCount, visiblePopupCount, foundProtectedPopup ? 1 : 0,
+        foundVisibleUnprotectedPopup ? 1 : 0,
+        static_cast<unsigned long>(panelAffinity),
+        static_cast<unsigned long>(trayAffinity));
+    require(ownedPopupCount >= 1 && !foundProtectedPopup && foundVisibleUnprotectedPopup);
+    overflowFlyout.Hide();
+    co_await NextNativeFrame();
+    // 兜底验证 SetWinEventHook(EVENT_OBJECT_SHOW)：即使是一个完全未调用 BindContentFlyoutPrivacy
+    // 的独立内容浮层（模拟二级子菜单/动态控件），弹出时也自动获 0x11，且托盘保持 WDA_NONE，关开关后同步还原。
+    require(vpaste::winui::IsPopupPrivacyEventHookInstalled());
+    require(vpaste::winui::SetCaptureHidden(true, &captureError) && captureError == 0);
+    // 先把复用池中已存在的隐藏 PopupWindowSiteBridge 显式还原为 WDA_NONE，确保下方可见浮层的 0x11
+    // 100% 由 EVENT_OBJECT_SHOW 钩子在显示瞬间实时施加，而非继承前一次 SetCaptureHidden(true) 残留状态。
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND hwnd, LPARAM) -> BOOL {
+        wchar_t cls[96]{};
+        const auto len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+        if (len > 0 && std::wstring_view{cls, static_cast<std::size_t>(len)} == vpaste::winui::kPopupWindowSiteBridgeClass) {
+            (void)SetWindowDisplayAffinity(hwnd, vpaste::winui::kWdaNone);
+        }
+        return TRUE;
+    }, 0);
+    Flyout unhookedFlyout;
+    unhookedFlyout.ShouldConstrainToRootBounds(false);
+    unhookedFlyout.Placement(Controls::Primitives::FlyoutPlacementMode::Bottom);
+    Border unhookedBody;
+    unhookedBody.Width(240);
+    unhookedBody.Height(440);
+    unhookedFlyout.Content(unhookedBody);
+    // 故意不调用 BindContentFlyoutPrivacy，专测 EVENT_OBJECT_SHOW 钩子自动拦截。
+    unhookedFlyout.ShowAt(g_panel.addTag);
+    co_await NextNativeFrame();
+    co_await AwaitNativeLoaded(unhookedBody);
+    co_await NextNativeFrame();
+    co_await NextNativeFrame();
+    require(unhookedFlyout.IsOpen());
+    scanPopups();
+    const BOOL gotTrayAfterUnhooked = GetWindowDisplayAffinity(popup, &trayAffinity);
+    std::fprintf(stderr,
+        "WinUI unhooked flyout EVENT_OBJECT_SHOW check (hidden=1): isOpen=%d ownedPopups=%d visiblePopups=%d visibleProtected=%d visibleUnprotected=%d popupAff=0x%lx trayAff=0x%lx\n",
+        unhookedFlyout.IsOpen() ? 1 : 0,
+        ownedPopupCount, visiblePopupCount,
+        foundVisibleProtectedPopup ? 1 : 0, foundVisibleUnprotectedPopup ? 1 : 0,
+        static_cast<unsigned long>(protectedPopupAffinity),
+        static_cast<unsigned long>(trayAffinity));
+    require(ownedPopupCount >= 1 && visiblePopupCount >= 1 &&
+        foundVisibleProtectedPopup && !foundVisibleUnprotectedPopup &&
+        gotTrayAfterUnhooked && trayAffinity == vpaste::winui::kWdaNone);
+    require(vpaste::winui::SetCaptureHidden(false, &captureError) && captureError == 0 &&
+        GetWindowDisplayAffinity(g_panel.window, &panelAffinity) &&
+        panelAffinity == vpaste::winui::kWdaNone &&
+        GetWindowDisplayAffinity(popup, &trayAffinity) &&
+        trayAffinity == vpaste::winui::kWdaNone);
+    scanPopups();
+    std::fprintf(stderr,
+        "WinUI unhooked flyout EVENT_OBJECT_SHOW check (hidden=0): ownedPopups=%d visiblePopups=%d protected=%d visibleUnprotected=%d panelAff=0x%lx trayAff=0x%lx\n",
+        ownedPopupCount, visiblePopupCount, foundProtectedPopup ? 1 : 0,
+        foundVisibleUnprotectedPopup ? 1 : 0,
+        static_cast<unsigned long>(panelAffinity),
+        static_cast<unsigned long>(trayAffinity));
+    require(ownedPopupCount >= 1 && !foundProtectedPopup && foundVisibleUnprotectedPopup);
+    unhookedFlyout.Hide();
+    co_await NextNativeFrame();
+    SetVisible(false, true, false);
     (void)vpaste::winui::SetCaptureHidden(savedCaptureHidden);
     g_panel.trayWindow.reset();
 }

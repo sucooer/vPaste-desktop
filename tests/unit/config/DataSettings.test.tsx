@@ -74,33 +74,76 @@ describe("Data settings actions", () => {
         expect(bridge.invoke).not.toHaveBeenCalledWith("cleanup_storage_history", expect.anything());
     });
 
-    it("saves the macOS screen capture setting and states its limit", async () => {
+    it("saves the macOS screen capture setting with concise subtitle and structured light info tooltip", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
         const onSave = vi.fn(async () => null);
+        const user = userEvent.setup();
         render(<MotionTestProvider><AppThemeProvider>
             <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
                 onBlockingOperationChange={vi.fn()} t={key => zhCN.translations[key] ?? key} />
         </AppThemeProvider></MotionTestProvider>);
         const setting = screen.getByRole("checkbox", { name: zhCN.translations["settings.hideInScreenCapture"] });
         expect(setting).not.toBeChecked();
-        expect(setting).toHaveAccessibleDescription(/macOS 15/);
-        await userEvent.setup().click(setting);
+        expect(zhCN.translations["settings.hideInScreenCapture.desc"]).not.toMatch(/[。.]$/)
+        expect(setting).toHaveAccessibleDescription(zhCN.translations["settings.hideInScreenCapture.desc"]);
+        expect(setting).not.toHaveAccessibleDescription(/macOS 15|Windows 10|2004|黑色区域/);
+
+        const infoButton = screen.getByRole("button", { name: zhCN.translations["settings.hideInScreenCapture.infoAria"] });
+        await user.hover(infoButton);
+        const tooltip = await screen.findByRole("tooltip");
+        const macLines = zhCN.translations["settings.hideInScreenCapture.infoMac"].split("\n");
+        expect(macLines).toHaveLength(3);
+        const tooltipItems = tooltip.querySelectorAll("[class*='setting-info-tooltip-item']");
+        expect(tooltipItems).toHaveLength(3);
+        expect(tooltip.querySelector("[class*='setting-info-tooltip']")).not.toBeNull();
+        for (const [idx, line] of macLines.entries()) {
+            expect(line).not.toMatch(/[。.]$/)
+            expect(tooltipItems[idx]).toHaveTextContent(line);
+        }
+        await user.unhover(infoButton);
+
+        // 键盘聚焦同样触发说明提示，且点击图标按钮绝不误触右侧开关。
+        infoButton.focus();
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(macLines[0]);
+        await user.click(infoButton);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(setting).not.toBeChecked();
+
+        await user.click(setting);
         expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
     });
 
-    it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("saves the Windows screen capture setting and describes Windows ($name)", async ({ pack }) => {
+    it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("saves the Windows screen capture setting with concise subtitle and structured Windows info tooltip ($name)", async ({ pack }) => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
         const onSave = vi.fn(async () => null);
+        const user = userEvent.setup();
         render(<MotionTestProvider><AppThemeProvider>
             <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
                 onBlockingOperationChange={vi.fn()} t={key => pack.translations[key] ?? key} />
         </AppThemeProvider></MotionTestProvider>);
         const setting = screen.getByRole("checkbox", { name: pack.translations["settings.hideInScreenCapture"] });
         expect(setting).not.toBeChecked();
-        expect(setting).toHaveAccessibleDescription(pack.translations["settings.hideInScreenCapture.descWin"]);
-        expect(setting).toHaveAccessibleDescription(/Windows 10.*2004/);
-        expect(setting).not.toHaveAccessibleDescription(/macOS/);
-        await userEvent.setup().click(setting);
+        expect(pack.translations["settings.hideInScreenCapture.desc"]).not.toMatch(/[。.]$/)
+        expect(setting).toHaveAccessibleDescription(pack.translations["settings.hideInScreenCapture.desc"]);
+        expect(setting).not.toHaveAccessibleDescription(/Windows 10|2004|macOS|黑色区域|black area/i);
+
+        const infoButton = screen.getByRole("button", { name: pack.translations["settings.hideInScreenCapture.infoAria"] });
+        await user.hover(infoButton);
+        const tooltip = await screen.findByRole("tooltip");
+        const winLines = pack.translations["settings.hideInScreenCapture.infoWin"].split("\n");
+        expect(winLines).toHaveLength(3);
+        const tooltipItems = tooltip.querySelectorAll("[class*='setting-info-tooltip-item']");
+        expect(tooltipItems).toHaveLength(3);
+        for (const [idx, line] of winLines.entries()) {
+            expect(line).not.toMatch(/[。.]$/)
+            expect(tooltipItems[idx]).toHaveTextContent(line);
+        }
+        expect(tooltip).not.toHaveTextContent(/macOS/);
+        await user.click(infoButton);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(setting).not.toBeChecked();
+
+        await user.click(setting);
         expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
     });
 
@@ -488,5 +531,158 @@ describe("Data settings actions", () => {
         await waitFor(() => expect(bridge.invoke).toHaveBeenCalledWith("cleanup_storage_history", { days: 30 }));
     });
 
+    it("resolves Windows summary chip icons case-insensitively and strips .exe suffix with fallback", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const bridge = createBridge();
+        vi.mocked(bridge.invoke).mockImplementation(async (command: string) => {
+            if (command === "list_recent_app_source_options") {
+                return [{ source: "code", icon_path: "C:\\icons\\code.png" }];
+            }
+            if (command === "list_running_app_source_options") {
+                return [{ source: "1Password", icon_path: "C:\\icons\\1password.png" }];
+            }
+            if (command === "estimate_storage_cleanup") return { bytes: 0, items: 0 };
+            return null;
+        });
 
+        const { container } = render(
+            <MotionTestProvider>
+                <AppThemeProvider>
+                    <DataSettings
+                        bridge={bridge}
+                        config={{ ...DEFAULT_CONFIG, ignored_app_sources: ["Code.EXE", "1password", "KeePass.exe"] }}
+                        storagePaths={null}
+                        onSave={vi.fn(async () => null)}
+                        onBlockingOperationChange={vi.fn()}
+                        t={key => key}
+                    />
+                </AppThemeProvider>
+            </MotionTestProvider>,
+        );
+
+        await waitFor(() => {
+            expect(bridge.convertFileSrc).toHaveBeenCalledWith("C:\\icons\\code.png");
+            expect(bridge.convertFileSrc).toHaveBeenCalledWith("C:\\icons\\1password.png");
+        });
+
+        const codeChip = screen.getByTitle("Code.EXE");
+        const onepassChip = screen.getByTitle("1password");
+        const keepassChip = screen.getByTitle("KeePass.exe");
+        expect(codeChip.querySelector("img")).not.toBeNull();
+        expect(onepassChip.querySelector("img")).not.toBeNull();
+        // 缺图应用回退首字母头像
+        expect(keepassChip.querySelector("img")).toBeNull();
+        expect(keepassChip.textContent).toContain("K");
+        expect(container.querySelectorAll(".MuiAvatar-square img")).toHaveLength(2);
+    });
+
+    it("shows a persistent dismissible alert when saving security toggles fails and clears it on next success", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const onSave = vi.fn()
+            .mockRejectedValueOnce(new Error("disk full"))
+            .mockResolvedValueOnce(null);
+        render(
+            <MotionTestProvider>
+                <AppThemeProvider>
+                    <DataSettings
+                        bridge={createBridge()}
+                        config={DEFAULT_CONFIG}
+                        storagePaths={null}
+                        onSave={onSave}
+                        onBlockingOperationChange={vi.fn()}
+                        t={(key, params) => params?.error ? `${key}:${params.error}` : key}
+                    />
+                </AppThemeProvider>
+            </MotionTestProvider>,
+        );
+        const user = userEvent.setup();
+        const captureToggle = screen.getByRole("checkbox", { name: "settings.hideInScreenCapture" });
+        await user.click(captureToggle);
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("disk full");
+
+        await user.click(captureToggle);
+        await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    });
+
+    it("distinguishes app list load failure with retry and blocks closing privacy dialog while saving", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const bridge = createBridge();
+        let runningAttempts = 0;
+        vi.mocked(bridge.invoke).mockImplementation(async (command: string) => {
+            if (command === "list_recent_app_source_options") return [];
+            if (command === "list_running_app_source_options") {
+                runningAttempts += 1;
+                if (runningAttempts <= 2) {
+                    throw new Error("enumerate failed");
+                }
+                return [{ source: "Notepad", icon_path: null }];
+            }
+            if (command === "estimate_storage_cleanup") return { bytes: 0, items: 0 };
+            return null;
+        });
+
+        let rejectSave!: (reason: Error) => void;
+        const onSave = vi.fn(() => new Promise<null>((_resolve, reject) => { rejectSave = reject; }));
+
+        render(
+            <MotionTestProvider>
+                <AppThemeProvider>
+                    <DataSettings
+                        bridge={bridge}
+                        config={DEFAULT_CONFIG}
+                        storagePaths={null}
+                        onSave={onSave}
+                        onBlockingOperationChange={vi.fn()}
+                        t={(key, params) => params?.error ? `${key}:${params.error}` : key}
+                    />
+                </AppThemeProvider>
+            </MotionTestProvider>,
+        );
+        const user = userEvent.setup();
+
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = await screen.findByRole("dialog", { name: "settings.privacyApps.manage" });
+        expect(await within(dialog).findByRole("alert")).toHaveTextContent("enumerate failed");
+
+        await user.click(within(dialog).getByRole("button", { name: "settings.updateRetry" }));
+        const notepadToggle = await within(dialog).findByRole("checkbox", { name: "Notepad" });
+
+        await user.click(notepadToggle);
+        const closeButtons = within(dialog).getAllByRole("button", { name: "common.close" });
+        for (const closeButton of closeButtons) {
+            expect(closeButton).toBeDisabled();
+        }
+
+        rejectSave(new Error("save failed"));
+        expect(await within(dialog).findByRole("alert")).toHaveTextContent("save failed");
+        for (const closeButton of closeButtons) {
+            expect(closeButton).toBeEnabled();
+        }
+    });
+
+    it("shows platform-consistent empty state copy in Windows privacy app dialog", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        render(
+            <MotionTestProvider>
+                <AppThemeProvider>
+                    <DataSettings
+                        bridge={createBridge()}
+                        config={DEFAULT_CONFIG}
+                        storagePaths={null}
+                        onSave={vi.fn(async () => null)}
+                        onBlockingOperationChange={vi.fn()}
+                        t={key => key}
+                    />
+                </AppThemeProvider>
+            </MotionTestProvider>,
+        );
+        const user = userEvent.setup();
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = await screen.findByRole("dialog", { name: "settings.privacyApps.manage" });
+        expect(await within(dialog).findByText("settings.privacyApps.helpWin")).toBeInTheDocument();
+        expect(within(dialog).queryByText("settings.privacyApps.noOptions")).not.toBeInTheDocument();
+        expect(within(dialog).getByRole("button", { name: "settings.privacyApps.choose" })).toBeEnabled();
+    });
 });
